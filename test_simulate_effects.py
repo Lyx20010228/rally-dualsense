@@ -94,6 +94,10 @@ class TestTriggerScale(unittest.TestCase):
         )
         for tag, effect, mode, p0, original, scaled in cases:
             for scale, expected in ((1.0, original), (0.70, scaled), (0.0, 0)):
+                if tag == "SHIFT":
+                    # 换挡不参与全局力度缩放：255 是它的设计满幅，
+                    # 被 0.70 削成 178 会与「换挡必须最明显」直接冲突。
+                    expected = original
                 with self.subTest(tag=tag, scale=scale), patch.object(sim, "TRIGGER_FORCE_SCALE", scale):
                     result = effect()
                     self.assertEqual(result, (mode, p0, expected, tag))

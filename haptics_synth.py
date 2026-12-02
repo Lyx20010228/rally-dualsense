@@ -49,18 +49,21 @@ ENGINE_HARMONICS = 4
 MASTER_LIMIT = 1.0
 
 # 各层混音权重
-W_ENGINE = 0.70
-W_ROAD = 1.00
-W_SLIP = 0.80
-W_IMPACT = 1.00
-W_SHIFT = 0.70
+W_ENGINE = 0.550
+W_ROAD = 0.600
+W_SLIP = 0.700
+W_IMPACT = 0.500
+W_SHIFT = 1.60
+SHIFT_CLICKS = 5
+SHIFT_CLICK_GAP = 0.012   # 12 ms：调制约 83 Hz，避开音圈推不动的 40 Hz 以下区间
+SHIFT_CLICK_DECAY = 0.06  # 单个咔哒的衰减时间常数（秒）      # 换挡咔哒次数：5 × 20ms = 100ms，压过常态层要够长0
 MIX_GAIN = 0.32          # 总线增益：常态必须留出动态余量（此前 0.55 让常态就顶到限幅，撞击再狠也听不出差别）
 
 # 真机运行时由合成线程定时刷新的观测值，供状态行显示（标定撞击阈值要用）
 STATUS = {"crashes": 0, "peak_g": 0.0, "peak_dv": 0.0}
 
 # 触发阈值
-SUSP_ACT_IMPACT = 1.6    # 悬挂变化率（1/秒）超过此值算一次冲击（待真机标定）
+SUSP_ACT_IMPACT = 3.0    # 悬挂变化率（1/秒）超过此值算一次冲击（待真机标定）
 IMPACT_REFRACTORY = 0.12  # 冲击不应期（秒）：一回冲击只算一次，否则变成持续振动
 SLIP_EXCESS_MS = 2.5     # 轮速超车速多少 m/s 算打滑
 
@@ -73,8 +76,10 @@ CRASH_DV_RATIO = 2.0     # 普通速度骤降必须明显高于近期平均减�
 CRASH_DV_HARD = 120.0    # 猛烈骤降直接判撞，不走比值门槛
 CRASH_REFRACTORY = 0.45  # 撞击不应期（秒）
 CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
-W_CRASH = 3.20           # 撞击层权重：短震也要明显压过常态
+W_CRASH = 2.00           # 撞击层权重：短震也要明显压过常态
 CRASH_DUCK = 0.85        # 撞击瞬间把其他层压掉的比例（让撞击在音色上也突出，不只是更响）
+SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
+                         # 改成让常态退让，峰值不涨、比例照样拉开
 
 BUILD = "2026-12-02j"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
@@ -352,7 +357,7 @@ class HapticSynth(object):
         # 换挡：挡位跳变 → 三连咔哒
         gear = sig.get("gear")
         if gear is not None and self.gear_prev is not None and gear != self.gear_prev:
-            self.shift_left = 3
+            self.shift_left = SHIFT_CLICKS
             self.shift_timer = 0.0
             self.n_shifts += 1
         if gear is not None:
@@ -368,7 +373,7 @@ class HapticSynth(object):
         fs = float(self.fs)
         c = self.coeff
         decay_impact = math.exp(-1.0 / (0.075 * fs))    # 75 ms
-        decay_shift = math.exp(-1.0 / (0.018 * fs))     # 18 ms
+        decay_shift = math.exp(-1.0 / (0.025 * fs))     # 25 ms：给 120 Hz 留够周期，频谱更集中
         decay_crash = math.exp(-1.0 / (0.075 * fs))    # 75 ms 低频体
         decay_crash_hi = math.exp(-1.0 / (0.020 * fs)) # 20 ms 高频瞬态
         soft_knee = self.limit * 0.85                   # 软膝起点
@@ -455,15 +460,22 @@ class HapticSynth(object):
             # --- 换挡：三连咔哒
             shf = 0.0
             if self.e_shift > 1e-4:
-                self._shf_phase += 72.0 * dt
+                # 咔哒基频 72 → 120 Hz：18 ms 的脉冲只能容纳 1.3 个 72 Hz 周期，
+                # 脉冲越短频谱越宽，能量向下摊到 33–40 Hz（实测 <40 Hz 占 62.8%），
+                # 那正是音圈推不动的区间，推不动就成机械噪声＝手柄发「滋啦」。
+                self._shf_phase += 120.0 * dt
                 shf = (math.sin(2.0 * math.pi * self._shf_phase) * 0.7
-                       + self.noise.next() * 0.3) * self.e_shift
+                       + self.noise.next() * 0.15) * self.e_shift
                 self.e_shift *= decay_shift
                 if self.e_shift < 1e-2:
                     self.e_shift = 0.0
             if self.shift_left > 0:
                 self.shift_timer += dt
-                if self.shift_timer >= 0.018:
+                # 咔哒间隔决定脉冲串的调制频率：20 ms 间隔的调制落在 50 Hz 以下，
+            # 正好是音圈推不动的区间（实测 24.5% 的能量在 40 Hz 以下），
+            # 推不动就变成机械噪声，听感是手柄发「滋啦」。压到 12 ms 后调制约 83 Hz，
+            # 进入音圈能跟的频段，咔哒该有的机械感还在。
+            if self.shift_timer >= SHIFT_CLICK_GAP:
                     self.shift_timer = 0.0
                     self.shift_left -= 1
                     self.e_shift = 1.0
@@ -471,11 +483,18 @@ class HapticSynth(object):
             # --- 混音
             # 撞击瞬间把常态层压下去（duck）：只为把撞击推得更响是不够的，
             # 之前常态就顶在限幅上，撞击加进去只是从 0.99 变成 1.00，手上分不出来。
-            duck = 1.0 - CRASH_DUCK * self.e_crash
-            if duck < 0.2:
-                duck = 0.2
-            base = (W_ENGINE * eng + W_IMPACT * imp + W_SHIFT * shf
-                    + W_SLIP * sl * trem) * duck + W_CRASH * crs
+            crash_duck = 1.0 - CRASH_DUCK * self.e_crash
+            if crash_duck < 0.2:
+                crash_duck = 0.2
+            # 换挡也走 duck：单靠抬权重会让五连咔哒叠上常态层、穿进 0.85 软膝，
+            # 削平就是宽频杂音（听感「滋啦」）。改成换挡时让常态层退到 40%，
+            # 换挡自身只受撞击 duck 影响，不被自己的 duck 压掉。
+            shift_duck = 1.0 - SHIFT_DUCK * min(1.0, self.e_shift)
+            if shift_duck < 0.2:
+                shift_duck = 0.2
+            duck = crash_duck * shift_duck
+            base = ((W_ENGINE * eng + W_IMPACT * imp + W_SLIP * sl * trem) * duck
+                    + W_SHIFT * shf * crash_duck + W_CRASH * crs)
             l = self.dc[0].process((base + W_ROAD * road_l * duck) * self.gain * MIX_GAIN)
             r = self.dc[1].process((base + W_ROAD * road_r * duck) * self.gain * MIX_GAIN)
             # 软膝限幅：0.85 以下完全线性，之上平滑压到 ±limit。
@@ -705,8 +724,16 @@ def selftest():
     return 0
 
 
-def run_device(seconds=0.0, gain=1.0):
-    """真机：共享内存 → 合成 → 写 DualSense 3/4 声道。需要 soundcard。"""
+def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
+    """真机：遥测 → 合成 → 写 DualSense 3/4 声道。需要 soundcard。
+
+    telemetry 传 dr2_telemetry 时改走原生 UDP 源；缺省仍读 WRC 共享内存，
+    行为与改造前完全一致。换挡检测与踏板仍复用 wrc_telemetry 的通用实现
+    （两者只依赖 gear 值与手柄状态，与遥测数据源无关）。
+
+    frame_source 用于 UDP 源：端口只能被一个 socket 绑定，主循环独占 reader，
+    本函数从共享帧槽取最新帧，不要再开第二个 UdpReader。
+    """
     try:
         import numpy  # noqa: F401
         import soundcard
@@ -722,8 +749,12 @@ def run_device(seconds=0.0, gain=1.0):
         return 3
     print("输出端点：%s（%s 声道）" % (spk.name, spk.channels))
 
+    tm = telemetry or wt
     synth = HapticSynth(gain=gain)
-    reader = wt.ShmReader()
+    # UDP 端口只能被一个 socket 绑定，主循环会把自己的帧槽传进来共用；
+    # 没传时才自己开数据源（WRC 共享内存可多进程读，不受此限）。
+    reader = frame_source if frame_source is not None else (
+        tm.UdpReader() if hasattr(tm, "UdpReader") else tm.ShmReader())
     shifter = wt.ShiftDetector()
     t0 = time.monotonic()
     frames_written = 0
@@ -745,7 +776,7 @@ def run_device(seconds=0.0, gain=1.0):
                 if frame is None:
                     synth.update(None, now)
                 else:
-                    sig = wt.to_signals(frame, *wt.pad_pedals(_pad()))
+                    sig = tm.to_signals(frame, *wt.pad_pedals(_pad()))
                     shifter.update(sig["gear"], now)
                     synth.update(sig, now)
                 low = synth.render(block)
@@ -767,7 +798,9 @@ def run_device(seconds=0.0, gain=1.0):
     dur = max(1e-6, time.monotonic() - t0)
     print("结束：%.1f 秒，冲击 %d 次，换挡 %d 次，峰值 %.3f"
           % (dur, synth.n_impacts, synth.n_shifts, synth.peak))
-    reader.close()
+    close = getattr(reader, "close", None)
+    if close is not None:
+        close()
     return 0
 
 

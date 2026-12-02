@@ -126,7 +126,7 @@ def selftest(*, trigger_scale=None):
 
 def game_label(game):
     if game == "auto":
-        names = " / ".join(spec["display_name"] for spec in launcher.GAMES.values())
+        names = " / ".join(spec["display_name"] for spec in launcher.GAMES.values() if not spec.get("udp"))
         return f"自动检测（{names}）"
     return launcher.GAMES[game]["display_name"]
 
@@ -170,8 +170,9 @@ def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7"):
 class Pedals:
     """让扳机和现有音圈入口共用已打开的手柄。"""
 
-    def __init__(self, pad):
+    def __init__(self, pad, telemetry=None):
         self.pad = pad
+        self.telemetry = telemetry or wt
         self.state = self
 
     def value(self, key):
@@ -192,7 +193,30 @@ class Pedals:
 
     def signals(self, frame):
         values = {"pedal": self.R2, "brake": self.L2}
-        return wt.to_signals(frame, **{k: v for k, v in values.items() if v is not None})
+        return self.telemetry.to_signals(frame, **{k: v for k, v in values.items() if v is not None})
+
+
+class FrameSlot:
+    """主循环与音圈线程共用的最新一帧。
+
+    UDP 端口只能被一个 socket 绑定，两个 UdpReader 会争抢 20777：
+    后建的那个直接 OSError，音圈整条线静音（实测症状就是手柄不震、
+    撞墙与路面全无反馈）。所以主循环独占 reader，音圈从这里取。
+    读取不清空——音圈的音频块比 80 Hz 遥测慢，清空会让它频繁拿到
+    None 而渐弱。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame = None
+
+    def put(self, frame):
+        with self._lock:
+            self._frame = frame
+
+    def read(self):
+        with self._lock:
+            return self._frame
 
 
 class AudioEndpoint:
@@ -235,7 +259,7 @@ def dualsense_endpoint(soundcard, stop, playing):
     return None
 
 
-def audio_worker(pedals, seconds, gain, stop, playing):
+def audio_worker(pedals, seconds, gain, stop, playing, telemetry=None, frame_source=None):
     old_pad = hs._DPAD
     old_finder = ha.find_haptic_endpoint
     ole32 = None
@@ -250,7 +274,8 @@ def audio_worker(pedals, seconds, gain, stop, playing):
             initialized = True
         hs._DPAD = pedals
         ha.find_haptic_endpoint = lambda sc: dualsense_endpoint(sc, stop, playing)
-        rc = hs.run_device(seconds=seconds, gain=gain)
+        rc = hs.run_device(seconds=seconds, gain=gain, telemetry=telemetry,
+                           frame_source=frame_source)
         if rc:
             print(f"音圈通道已跳过，状态码 {rc}", flush=True)
     except Exception as exc:
@@ -295,6 +320,42 @@ def release(sim, pad, off):
             time.sleep(1.0 / HZ)
 
 
+_console_handler = None
+
+
+def install_console_cleanup(sim, pad, off):
+    """点窗口 X 关控制台时，Windows 直接终止进程，finally 来不及执行。
+
+    DS5 的自适应扳机是持久状态，只认 Off 指令或断电——所以程序被强关后
+    扳机会停在最后一个效果上，手感上就是「窗口都关了还在顶」。这里注册
+    控制台事件回调，在系统给出的约 5 秒清理窗口内把两个扳机复位。
+    返回值必须一直持有，否则回调被回收，事件就没人接。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _on_event(event):
+            # 2 = CLOSE（点 X / 关窗）, 5 = LOGOFF, 6 = SHUTDOWN
+            if event in (2, 5, 6):
+                try:
+                    release(sim, pad, off)
+                except Exception:
+                    pass
+                return 1
+            return 0
+
+        callback = prototype(_on_event)
+        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(callback, True):
+            return None
+        return callback
+    except Exception:
+        return None
+
+
 def status_worker(pending, stop):
     stdout = sys.stdout
     buffer = getattr(stdout, "buffer", None)
@@ -332,6 +393,10 @@ def status_worker(pending, stop):
 
 
 def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7"):
+    telemetry = wt
+    if game == "dr2":
+        import dr2_telemetry as telemetry
+
     game_exe = launcher.GAMES[game]["exe"] if game != "auto" else None
     game_target = game_exe or "任何已知 WRC 游戏进程"
     print(f"WRC7-DualSense 构建 {hs.BUILD}（撞击/触觉已启用）", flush=True)
@@ -344,26 +409,34 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
     audio_thread = None
     stop = threading.Event()
     audio_playing = threading.Event()
-    reader = wt.ShmReader()
+    reader = telemetry.UdpReader() if game == "dr2" else telemetry.ShmReader()
+    # UDP 只能被一个 socket 绑定，主循环独占 reader，音圈从帧槽取最新帧。
+    frame_slot = FrameSlot() if game == "dr2" else None
     off = (sim.TriggerModes.Off, 0, 0, "OFF")
     try:
         if pad_library is not None:
             try:
                 pad = open_pad(pad_library)
                 print(f"手柄扳机输出已启动：{HZ} Hz")
+                global _console_handler
+                _console_handler = install_console_cleanup(sim, pad, off)
             except Exception as exc:
                 print(f"手柄通道已跳过：{exc}")
-        pedals = Pedals(pad)
+        pedals = Pedals(pad, telemetry)
         if audio_ready:
             audio_thread = threading.Thread(target=audio_worker,
-                                            args=(pedals, seconds, gain, stop, audio_playing), daemon=True)
+                                            args=(pedals, seconds, gain, stop, audio_playing,
+                                                  telemetry, frame_slot),
+                                            daemon=True)
             audio_thread.start()
 
+        # DR2 的帧标定由 UdpReader 完成；扳机状态消费两种源共用的 signals 字典。
         state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
         pending = deque(maxlen=1)  # 终端慢时只保留最新快照，主循环不等待。
         wait_hint = f"最多等 {wait:g} 秒" if wait else "不限时"
         idle_hint = (f"，连续 {idle_exit:g} 秒无新帧则退出" if idle_exit else "，常驻不退出")
-        print(f"正在等待游戏遥测首帧（{wait_hint}）{idle_hint}。"
+        source_hint = "等待 UDP 数据包（进赛道才会发包）" if game == "dr2" else "等待共享内存遥测首帧"
+        print(f"正在{source_hint}（{wait_hint}）{idle_hint}。"
               "任何时候都可以先开本程序再进游戏；关窗口或 Ctrl+C 停止。", flush=True)
         threading.Thread(target=status_worker, args=(pending, stop), daemon=True).start()
         start = next_tick = status_at = time.monotonic()
@@ -394,18 +467,32 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
                         print(f"连续 {launcher.GAME_GRACE:g} 秒未检测到 {game_target}，自动退出。",
                               flush=True)
                         break
-            try:
-                frame = reader.read()
-            except Exception as exc:   # 游戏退出会回收共享内存，常驻进程不能跟着死
-                if not warned_read:
-                    print(f"读取遥测失败（{exc}），继续等待游戏，不退出。", flush=True)
-                    warned_read = True
-                frame = None
-            if frame is not None:
-                last_frame, last_new = frame, now
+            # 主循环 60 Hz，DR2 遥测 79.8 Hz：每轮只读一包会持续积压，
+            # 实测包龄能堆到 17 秒，撞击在队列里被抹平、换挡比画面晚十几秒。
+            # 按 reader.drain_max 排空到生产速率（WRC 是共享内存，没有队列，保持 1）。
+            drain_max = getattr(reader, "drain_max", 1)
+            if not isinstance(drain_max, int) or drain_max < 1:
+                drain_max = 4
+            got_frame = None
+            for _ in range(drain_max):
+                try:
+                    frame = reader.read()
+                except Exception as exc:   # 游戏退出会回收共享内存，常驻进程不能跟着死
+                    if not warned_read:
+                        print(f"读取遥测失败（{exc}），继续等待游戏，不退出。", flush=True)
+                        warned_read = True
+                    frame = None
+                    break
+                if frame is None:
+                    break
+                got_frame = frame
                 frames += 1
                 warned_odd = warned_read = False
-            elif reader.stuck_odd and not warned_odd:
+                if frame_slot is not None:
+                    frame_slot.put(frame)
+            if got_frame is not None:
+                last_frame, last_new = got_frame, now
+            elif getattr(reader, "stuck_odd", False) and not warned_odd:
                 print("遥测序号持续为奇数，读到了半帧；等待补丁恢复。", flush=True)
                 warned_odd = True
             if last_new is None:
@@ -465,7 +552,7 @@ def main():
     parser = ChineseArgumentParser(add_help=False, usage=argparse.SUPPRESS)
     parser.add_argument("-h", "--help", action="store_true")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--dry-run", action="store_true")
+    modes.add_argument("--dry-run", nargs="?", type=float, const=8.0)
     modes.add_argument("--selftest", action="store_true")
     modes.add_argument("--find-game", action="store_true")
     parser.add_argument("-s", "--seconds", type=float)
@@ -475,23 +562,24 @@ def main():
     parser.add_argument("--idle-exit", type=float, default=0.0)
     parser.add_argument("--test-crash", action="store_true")
     parser.add_argument("--exit-with-game", action="store_true")
+    game_choices = (*launcher.GAMES, "auto")
     parser.add_argument("--game", default="wrc7")
     args = parser.parse_args()
-    if args.game != "auto" and args.game not in launcher.GAMES:
-        parser.exit(2, "--game 参数无效，可选值：wrc7、wrc9、auto。\n")
+    if args.game not in game_choices:
+        parser.exit(2, f"--game 参数无效，可选值：{'、'.join(game_choices)}。\n")
     if not 0.0 <= args.trigger_scale <= 1.0:
         parser.error("扳机力度缩放无效")
     if args.help:
-        print("用法：run.py [--dry-run | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
+        print("用法：run.py [--dry-run [秒数] | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
               " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
-              " [--game {wrc7,wrc9,auto}]\n"
+              f" [--game {{{','.join(game_choices)}}}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
               "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，默认 0.70）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
               "--find-game 只查找游戏目录与遥测补丁，不启动设备。\n"
-              "--game 选择游戏进程（默认 wrc7；auto 匹配任一已知 WRC 游戏）。\n"
+              f"--game 可选 {'、'.join(game_choices)}（默认 wrc7；auto 仅匹配 WRC；DR2 必须显式选择）。\n"
               f"--exit-with-game 连续 {launcher.GAME_GRACE:g} 秒未检测到游戏进程时退出。")
         return 0
     if args.find_game:
@@ -499,10 +587,11 @@ def main():
             game_dir = launcher.find_game_dir(key)
             print(f"游戏={spec['display_name']}")
             print(f"游戏目录：{game_dir or '未找到'}")
-            print(f"遥测补丁：{'已安装' if launcher.patch_installed(game_dir) else '未检测到'}")
+            print(launcher.telemetry_status(game_dir, key))
         return 0
-    seconds = args.seconds if args.seconds is not None else (8.0 if args.dry_run else 0.0)
-    if not math.isfinite(seconds) or seconds < 0 or (args.dry_run and seconds == 0):
+    offline = args.dry_run is not None
+    seconds = args.seconds if args.seconds is not None else (args.dry_run if offline else 0.0)
+    if not math.isfinite(seconds) or seconds < 0 or (offline and seconds == 0):
         parser.error("秒数无效")
     if not math.isfinite(args.wait) or args.wait < 0:
         parser.error("首帧等待秒数无效")
@@ -515,7 +604,7 @@ def main():
         print("测试模式：每 2.5 秒凭空触发一次撞击震动，用于确认撞击层到底有没有出声。", flush=True)
     if args.selftest:
         return selftest(trigger_scale=args.trigger_scale)
-    if args.dry_run:
+    if offline:
         return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale, game=args.game)
     return live(seconds, args.gain, args.wait, args.idle_exit,
                 exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game)

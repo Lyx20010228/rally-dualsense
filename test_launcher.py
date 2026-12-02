@@ -62,11 +62,14 @@ class SteamDiscoveryTests(unittest.TestCase):
         return manifest.parent / "common" / install_dir
 
     def test_game_table_has_both_complete_entries(self):
+        # DR2 走原生 UDP，额外带 udp 标记；其余字段与 WRC 条目结构一致。
         self.assertEqual(launcher.GAMES, {
             "wrc7": {"display_name": "WRC 7", "exe": "WRC7.exe", "app_ids": (621830, 621020),
                      "match_name": "WRC 7", "config_dir": "WRC7"},
             "wrc9": {"display_name": "WRC 9", "exe": "WRC9.exe", "app_ids": (1267540,),
                      "match_name": "WRC 9", "config_dir": "WRC9"},
+            "dr2": {"display_name": "DiRT Rally 2.0", "exe": "dirtrally2.exe", "app_ids": (690790,),
+                    "match_name": "DiRT Rally 2.0", "config_dir": "DiRT Rally 2.0", "udp": True},
         })
 
     def test_selects_game_by_key_and_defaults_to_wrc7(self):

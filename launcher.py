@@ -15,6 +15,8 @@ GAMES = {
              "match_name": "WRC 7", "config_dir": "WRC7"},
     "wrc9": {"display_name": "WRC 9", "exe": "WRC9.exe", "app_ids": (1267540,),
              "match_name": "WRC 9", "config_dir": "WRC9"},
+    "dr2": {"display_name": "DiRT Rally 2.0", "exe": "dirtrally2.exe", "app_ids": (690790,),
+            "match_name": "DiRT Rally 2.0", "config_dir": "DiRT Rally 2.0", "udp": True},
 }
 PATCH_FILES = ("WrcInjectionPayload.dll", "PhysXCooking64_s_org.dll")
 # 游戏退出后多久收尾：走 Steam 启动项时程序与游戏同生命周期，
@@ -194,13 +196,13 @@ def _running_exe(wanted):
 
 
 def running_game() -> Optional[str]:
-    """返回任一正在运行的已知游戏键；都未检测到时返回空值。"""
-    keys_by_exe = {spec["exe"].casefold(): key for key, spec in GAMES.items()}
+    """返回自动检测到的 WRC 游戏键；都未检测到时返回空值。"""
+    keys_by_exe = {spec["exe"].casefold(): key for key, spec in GAMES.items() if not spec.get("udp")}
     return keys_by_exe.get(_running_exe(keys_by_exe))
 
 
 def game_running(name=None) -> bool:
-    """指定文件名时只查该进程；不指定时查任一已知游戏。"""
+    """指定文件名时只查该进程；不指定时走 WRC 自动检测。"""
     if name is None:
         return running_game() is not None
     return isinstance(name, str) and _running_exe({name.casefold()}) is not None
@@ -224,13 +226,21 @@ def wait_game_exit(poll=2.0, grace=None) -> bool:
         time.sleep(poll)
 
 
-def patch_installed(game_dir) -> bool:
+def patch_installed(game_dir, *, game=None) -> bool:
+    if GAMES.get(game, {}).get("udp"):
+        return True
     if not game_dir:
         return False
     try:
         return all((Path(game_dir) / name).is_file() for name in PATCH_FILES)
     except (OSError, ValueError, TypeError):
         return False
+
+
+def telemetry_status(game_dir, game):
+    if GAMES[game].get("udp"):
+        return "遥测：原生 UDP，无需补丁"
+    return f"遥测补丁：{'已安装' if patch_installed(game_dir, game=game) else '未检测到'}"
 
 
 def main(argv=None):
@@ -248,7 +258,7 @@ def main(argv=None):
         if len(found) > 1 or key != "wrc7":
             print(f"游戏={GAMES[key]['display_name']}")
         print(f"游戏目录：{path}")
-        print(f"遥测补丁：{'已安装' if patch_installed(path) else '未检测到'}")
+        print(telemetry_status(path, key))
     print(f"Steam 库数量：{len(libraries)}")
     return 0
 

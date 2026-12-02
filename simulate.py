@@ -40,7 +40,7 @@ BRAKE_CURVE        = 5.0
 # ---- gear-shift burst ----
 SHIFT_FREQ         = 10
 SHIFT_AMP          = 255
-SHIFT_MS           = 100.0
+SHIFT_MS           = 140.0   # 换挡脉冲时长：DR2 一次换挡动作约 200ms，100ms 只盖到一半
 
 # ---- rev-limiter buzz ----
 REV_RATIO          = 0.93    # fraction of max rpm that fires the buzz
@@ -149,6 +149,11 @@ def _scale_force(force):
 def effect_for_r2(state, accel, rpm_ratio, now):
     """Return (mode, p0, scaled force byte, tag) for the throttle trigger."""
     mode, p0, force, tag = _raw_effect_for_r2(state, accel, rpm_ratio, now)
+    if tag == "SHIFT":
+        # 换挡是唯一必须压过一切的反馈，不参与全局力度缩放。
+        # SHIFT_AMP 本来就是 255 满幅，再乘 0.70 只剩 178，
+        # 满幅都不一定抢得过常态层，没道理让缩放再分掉三成。
+        return mode, p0, max(0, min(255, int(force))), tag
     return mode, p0, _scale_force(force), tag
 
 

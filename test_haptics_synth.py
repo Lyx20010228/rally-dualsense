@@ -185,14 +185,14 @@ class TestShift(unittest.TestCase):
             s.update(sig(gear=3), now=i / 60.0)
         self.assertEqual(s.n_shifts, 0)
 
-    def test_three_clicks_sent(self):
-        """换挡一次要发三个咔哒（三连脉冲），不是单个。"""
+    def test_clicks_sent(self):
+        """换挡要发完整的一串咔哒，不是单个。次数由 SHIFT_CLICKS 决定。"""
         s = hs.HapticSynth()
         s.update(sig(gear=2), now=0.0)
         s.update(sig(gear=3), now=0.0167)
-        self.assertEqual(s.shift_left, 3)
-        s.render(int(hs.FS_GEN * 0.1))     # 0.1 秒够发完三联
-        self.assertEqual(s.shift_left, 0, "三连没发完")
+        self.assertEqual(s.shift_left, hs.SHIFT_CLICKS)
+        s.render(int(hs.FS_GEN * 0.2))     # 0.2 秒够发完一整串
+        self.assertEqual(s.shift_left, 0, "咔哒没发完")
 
 
 class TestSilence(unittest.TestCase):
@@ -431,7 +431,7 @@ class TestCrashTransient(unittest.TestCase):
                 low = 0.85 * math.sin(math.tau * 75 * phase_t) * math.exp(-t / 0.075)
                 high = (0.60 * math.sin(math.tau * 110 * phase_t) + 0.70 * noise.next())
                 high *= math.exp(-t / 0.020) * (1.5 if i < 90 else 1.0)
-                self.assertAlmostEqual(actual, dc.process(0.32 * 0.1 * 3.20 * (low + high)))
+                self.assertAlmostEqual(actual, dc.process(hs.MIX_GAIN * 0.1 * hs.W_CRASH * (low + high)))
 
     def test_hard_dv_bypasses_high_base(self):
         for dv, expected in ((130.0, 1), (100.0, 0), (20.0, 0)):
