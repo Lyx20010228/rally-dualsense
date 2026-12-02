@@ -43,6 +43,7 @@ WRC7.exe
 2. **装遥测补丁**（只 WRC 7 / WRC 9 需要，DR2 跳过这步）：自行获取 WRC 遥测补丁（同一份补丁覆盖 WRC 7/8/9，同一安装脚本）并装进游戏目录。装好后游戏目录里应该有 `WrcInjectionPayload.dll` 和 `PhysXCooking64_s_org.dll`（后者是原版备份，卸载时用它换回 `PhysXCooking64_s.dll`）。
    DR2 不用补丁，但要在 `Documents\My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml` 里把 `udp enabled="true"`、`extradata="3"`、`port="20777"` 打开。
 3. **拿到本程序**：下载 Release 里的 `Rally-DualSense.exe`（单文件，目标机不用装 Python）；或者克隆源码自己跑（见下面「依赖」）。
+   v0.2.1 及更早版本的附件名仍是 `WRC7-DualSense.exe`——内容一样，改不改名都能用，启动脚本两个名都认。
 4. **放到固定目录**，例如 `E:\Apps\wrc7_dualsense\`，把 `Rally-DualSense.exe` 和 `launch.bat` 放在同一个文件夹里。
 5. **自检两条**：
 
