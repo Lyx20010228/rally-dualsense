@@ -1,0 +1,5 @@
+# 统一换行：源码与文档用 LF，批处理必须 CRLF 否则 cmd 会认错标签。
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.py text eol=lf

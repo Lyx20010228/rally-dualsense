@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.log
+crash_peaks.log
+
+# 构建产物
+build/
+dist/
+*.spec
+
+# 第三方遥测补丁本体，绝不入库
+WrcInjectionPayload.dll
+PhysXCooking64_s.dll
+PhysXCooking64_s_org.dll
+
+# 本地环境
+.venv/
+venv/
+.env

@@ -1,0 +1,794 @@
+# -*- coding: utf-8 -*-
+"""haptics_synth.py — B1 音圈触觉：遥测参数 → 合成波形 → DualSense 声道 3/4
+
+与 haptics_audio.py（B2 抓游戏音频）的区别：
+    B2 抓现成的声音，B1 用遥测参数自己造声音。
+    B1 每个效果都对应明确的物理量，可复现、可标定，代价是要自己写 DSP。
+
+数据源：wrc_telemetry.to_signals() 的字典（rpm / rpm_ratio / susp[4] /
+wheel_speed[4] / slip / lock / gear / pedal / speed_kmh）。60 Hz 遥测，
+音频在 3 kHz 生成后 ×16 线性插值到 48 kHz —— 所有内容都在 400 Hz 以下，
+3 kHz 生成率绰绰有余，还省 CPU（纯 Python，不需要 numpy）。
+
+五个声音层：
+    引擎  ：f0 = rpm/60 × (缸数/2)，4 缸四冲程 3000 rpm → 100 Hz。叠加谐波。
+    路面  ：白噪 → 150 Hz 低通，幅度由悬挂行程变化率驱动。糙路才响。
+    打滑  ：摩擦噪声，幅度由「轮速 − 车速」超出量驱动。
+    冲击  ：悬挂突变 / 垂直 G 突变 → 一次性衰减脉冲（落地、撞墙）。
+    换挡  ：挡位跳变 → 短促咔哒（三连脉冲）。
+
+左右分工：引擎居中；路面/打滑/冲击按左右轮悬挂活跃度分侧——哪边压到碎石哪边震。
+
+零依赖：DSP、WAV 输出、频谱分析全用标准库。只有真往手柄写才需要 soundcard。
+
+用法：
+    python haptics_synth.py --selftest              # 自检 + 合成 1 秒试听波形
+    python haptics_synth.py --wav out.wav -s 12     # 假驾驶数据 → 全链路 → 4 声道 WAV
+    python haptics_synth.py --analyze out.wav       # 验 WAV：1/2 必须静音，3/4 必须有内容
+    python haptics_synth.py --device -s 30          # 真机：读共享内存 → 音圈（需 soundcard）
+"""
+
+import argparse
+import math
+import os
+import struct
+import sys
+import time
+import wave
+
+import wrc_telemetry as wt
+
+# ------------------------------------------------------------------ 参数
+
+FS_GEN = 3000            # 合成采样率
+UPSAMPLE = 16            # → 48000
+FS_OUT = FS_GEN * UPSAMPLE
+
+CYLINDERS = 4            # 四缸四冲程：每转点火 cyl/2 次
+ENGINE_HARMONICS = 4
+MASTER_LIMIT = 1.0
+
+# 各层混音权重
+W_ENGINE = 0.70
+W_ROAD = 1.00
+W_SLIP = 0.80
+W_IMPACT = 1.00
+W_SHIFT = 0.70
+MIX_GAIN = 0.32          # 总线增益：常态必须留出动态余量（此前 0.55 让常态就顶到限幅，撞击再狠也听不出差别）
+
+# 真机运行时由合成线程定时刷新的观测值，供状态行显示（标定撞击阈值要用）
+STATUS = {"crashes": 0, "peak_g": 0.0, "peak_dv": 0.0}
+
+# 触发阈值
+SUSP_ACT_IMPACT = 1.6    # 悬挂变化率（1/秒）超过此值算一次冲击（待真机标定）
+IMPACT_REFRACTORY = 0.12  # 冲击不应期（秒）：一回冲击只算一次，否则变成持续振动
+SLIP_EXCESS_MS = 2.5     # 轮速超车速多少 m/s 算打滑
+
+# 撞击（撞墙/撞树）：横向或纵向大 G、或速度骤降，任一命中即算一次撞击
+CRASH_G_LAT = 2.0        # 横向加速度（g）：WRC 过弯极限约 1.5 g，留余量
+CRASH_G_LON = 2.6        # 纵向加速度（g）：重刹车约 1.5 g，不许误触
+CRASH_DV = 25.0          # 速度骤降率（m/s²）：判断"绝对剧烈"用，也是日志口径
+CRASH_DV_MIN = 60.0      # 真撞实测 184~573 m/s²，常态行驶 <=14，下限抬到 60 留足余量
+CRASH_DV_RATIO = 2.0     # 且必须明显高于近期平均减速（重刹车是持续减速，比值接近 1）
+CRASH_REFRACTORY = 0.8   # 撞击不应期（秒）
+CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
+W_CRASH = 2.60           # 撞击层权重：常态压下去之后，撞击要明显跳起来
+CRASH_DUCK = 0.85        # 撞击瞬间把其他层压掉的比例（让撞击在音色上也突出，不只是更响）
+
+BUILD = "2026-12-02h"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
+
+# 低转速补频：怠速 4 缸基频约 27 Hz，音圈跟不动只会「噗噗」响（停车时的滋啦）。
+# 低于 60 Hz 时按 40~60 Hz 区间平滑上抬，最多抬到两倍频。
+F0_LIFT_HI = 60.0
+F0_LIFT_LO = 40.0
+
+WHEEL_RADIUS_M = getattr(wt, "WHEEL_RADIUS_M", 0.32)
+
+
+# ------------------------------------------------------------------ 基础件
+
+class Noise(object):
+    """确定性 LCG 白噪，seed 固定 → 单测可复现。"""
+
+    __slots__ = ("s",)
+
+    def __init__(self, seed=20261202):
+        self.s = seed & 0x7FFFFFFF
+
+    def next(self):
+        self.s = (1103515245 * self.s + 12345) & 0x7FFFFFFF
+        return (self.s / 0x3FFFFFFF) - 1.0
+
+
+class OnePole(object):
+    """一阶低通，用来做噪声整形（比 Biquad 便宜，够用）。"""
+
+    __slots__ = ("a", "y")
+
+    def __init__(self, fs, cutoff):
+        self.a = 1.0 - math.exp(-2.0 * math.pi * cutoff / fs)
+        self.y = 0.0
+
+    def process(self, x):
+        self.y += self.a * (x - self.y)
+        return self.y
+
+
+def smooth(cur, target, coeff):
+    return cur + (target - cur) * coeff
+
+
+def _soft(x, limit, knee):
+    """软膝限幅：膝点以下完全线性，以上用 tanh 平滑趋近 ±limit。
+
+    撞击层要够狠，但直接把波峰切平会产生新的高频杂音（听起来又像「滋啦」），
+    所以用一个不含折点的过渡段代替硬削顶。
+    """
+    ax = x if x >= 0.0 else -x
+    if ax <= knee:
+        return x
+    span = limit - knee
+    if span <= 1e-9:
+        return limit if x > 0.0 else -limit
+    v = knee + span * math.tanh((ax - knee) / span)
+    return v if x > 0.0 else -v
+
+
+def _log_path():
+    """极值日志落盘位置：exe/脚本所在目录（打包后 sys.executable 指向 exe）。"""
+    base = sys.executable if getattr(sys, "frozen", False) else __file__
+    return os.path.join(os.path.dirname(os.path.abspath(base)), "crash_peaks.log")
+
+
+# ------------------------------------------------------------------ 合成器
+
+class HapticSynth(object):
+    """遥测 → 音圈波形。update() 喂 60 Hz 遥测，render() 出 3 kHz 立体声。"""
+
+    def __init__(self, fs=FS_GEN, cylinders=CYLINDERS, seed=20261202,
+                 cutoff_engine=300.0, cutoff_road=110.0, cutoff_slip=170.0,
+                 gain=1.0, limit=MASTER_LIMIT, smoothing=0.02):
+        # smoothing 是 3 kHz 上逐样本一阶系数：0.02 ≈ 16 ms 时间常数，
+        # 正好跟一帧 60 Hz 遥测对齐；给太大会有台阶声，给太慢手感会拖。
+        self.fs = fs
+        self.cylinders = cylinders
+        self.gain = gain
+        self.limit = limit
+        self.coeff = smoothing
+
+        self.noise = Noise(seed)
+        # 全部换成两级级联（12 dB/oct）：一阶在 3 kHz 下漏出的近奈奎斯特能量，
+        # 会被 ×16 插值敷衍成可听的沙沙声，这是「滋啦」的主因。
+        self.lp_engine = TwoPole(fs, cutoff_engine)
+        self.lp_road = [TwoPole(fs, cutoff_road), TwoPole(fs, cutoff_road)]
+        self.lp_slip = TwoPole(fs, cutoff_slip)
+        self.lp_impact = TwoPole(fs, 150.0)
+        self.dc = [DcBlock(fs), DcBlock(fs)]
+
+        # 目标值（由遥测设定）
+        self.t_engine = 0.0
+        self.t_road = [0.0, 0.0]
+        self.t_slip = 0.0
+        self.t_impact = 0.0       # 冲击是脉冲，直接置 1，内部衰减
+        self.t_shift = 0.0
+
+        # 当前包络
+        self.e_engine = 0.0
+        self.e_road = [0.0, 0.0]
+        self.e_slip = 0.0
+        self.e_impact = 0.0
+        self.e_crash = 0.0
+        self._crs_phase = 0.0
+        self.e_shift = 0.0
+
+        self.phase = 0.0          # 引擎相位
+        self.f0 = 0.0
+        self.f0_target = 0.0
+
+        self.susp_prev = None
+        self.gear_prev = None
+        self.last_t = None
+
+        self.shift_left = 0       # 换挡还要发几个咔哒
+        self.shift_timer = 0.0
+        self.g_lon = 0.0
+        self._slip_n = 0
+        self._imp_phase = 0.0
+        self._shf_phase = 0.0
+        self.last_impact_t = -1e9     # 冲击不应期，防止一帧一触发变成持续振动
+
+        # 统计（自检与单测用）
+        self.n_impacts = 0
+        self.n_shifts = 0
+        self.n_crashes = 0
+        self.peak_g = 0.0        # 观测到的最大合成 G（标定用）
+        self.peak_dv = 0.0       # 观测到的最大减速（m/s²，标定用）
+        self.speed_prev = None
+        self.dv_hist = []        # 最近几帧的减速率，用于算"近期平均"，是判撞的基线
+        self.last_crash_t = -1e9
+        self.t_crash = 0.0
+        self.n_clipped = 0
+        self.peak = 0.0
+
+    def fire_crash(self, strength=1.0):
+        """凭空放一次撞击（--test-crash 用，纯排查手段）。"""
+        self.t_crash = max(self.t_crash, min(1.0, strength))
+        self.n_crashes += 1
+
+    def dv_avg(self):
+        """近期平均减速率。历史不足时给 1.0，避免刚启动就被比值判定误触。"""
+        if len(self.dv_hist) < 2:
+            return 1.0
+        return sum(self.dv_hist) / float(len(self.dv_hist))
+
+    def _log_peak(self, kind, dv, g_lat, g_lon, susp_rate, speed):
+        """把观测到的极值写进日志（撞墙阈值只能靠真机数据标定）。
+
+        日志落在程序目录，真机跑一轮就能拿到「游戏到底给了什么数值」。
+        """
+        try:
+            with open(_log_path(), "a", encoding="utf-8") as fp:
+                fp.write("%s t=%.3f dv=%.1f g_lat=%.2f g_lon=%.2f susp_rate=%.2f speed=%.1f\n"
+                         % (kind, time.monotonic(), dv, g_lat, g_lon, susp_rate, speed * 3.6))
+        except Exception:
+            pass
+
+    # ---------------- 遥测输入
+
+    def update(self, sig, now=None):
+        """喂一帧 to_signals() 的结果。sig 为 None 表示无遥测 → 逐渐静音。"""
+        if now is None:
+            now = time.monotonic()
+        dt = 0.0167 if self.last_t is None else max(1e-3, min(0.5, now - self.last_t))
+        self.last_t = now
+
+        if sig is None:
+            self.t_engine = 0.0
+            self.t_road = [0.0, 0.0]
+            self.t_slip = 0.0
+            self.susp_prev = None
+            return
+
+        rpm = float(sig.get("rpm") or 0.0)
+        ratio = float(sig.get("rpm_ratio") or 0.0)
+        pedal = float(sig.get("pedal") or 0.0) / 255.0
+
+        # 引擎：基频随转速，幅度看油门与转速
+        self.f0_target = rpm / 60.0 * (self.cylinders / 2.0)
+        load = 0.25 + 0.75 * min(1.0, ratio)
+        self.t_engine = min(1.0, (0.35 + 0.65 * pedal) * load)
+
+        # 路面：四轮悬挂行程变化率 → 左右两侧各自活跃度
+        susp = sig.get("susp") or [0.0, 0.0, 0.0, 0.0]
+        speed = max(0.0, float(sig.get("speed_kmh") or 0.0)) / 3.6
+        act = [0.0, 0.0]
+        if self.susp_prev is not None:
+            # susp 顺序 FL,FR,RL,RR（wrc_telemetry.WHEEL_ORDER）
+            d = [abs(susp[i] - self.susp_prev[i]) / dt for i in range(4)]
+            act[0] = (d[0] + d[2]) / 2.0      # 左侧 FL+RL
+            act[1] = (d[1] + d[3]) / 2.0      # 右侧 FR+RR
+            speed_gate = min(1.0, speed / 12.0)   # 静止时不该有路面震
+            for i in (0, 1):
+                self.t_road[i] = min(1.6, act[i] * 0.55) * speed_gate
+            if max(act) > SUSP_ACT_IMPACT and (now - self.last_impact_t) >= IMPACT_REFRACTORY:
+                self.t_impact = 1.0
+                self.last_impact_t = now
+                self.n_impacts += 1
+            # 悬挂剧烈冲击（撞树/上路肩被打断）也是撞击的旁证：
+            # 速度判据在低速蹭撞时可能不够响，这条兜住。
+            if max(act) > CRASH_SUSP_RATE and (now - self.last_crash_t) >= CRASH_REFRACTORY:
+                self.t_crash = max(self.t_crash, 0.85)
+                self.last_crash_t = now
+                self.n_crashes += 1
+                self._log_peak("SUSP", 0.0, 0.0, 0.0, max(act), speed)
+        self.susp_prev = list(susp)
+
+        # 打滑：轮速 − 车速 的超出量
+        excess = 0.0
+        for w in (sig.get("wheel_speed") or [0.0]):
+            excess = max(excess, w * WHEEL_RADIUS_M - speed)
+        self.t_slip = 0.0 if excess <= SLIP_EXCESS_MS else min(1.0, (excess - SLIP_EXCESS_MS) / 6.0)
+
+        # 撞墙/撞树：横向或纵向大 G、速度骤降，任一命中即触发一次强振动。
+        # 三项取最大值当强度，超过 1 就触发；同时记录观测峰值供标定。
+        g_lat = abs(float(sig.get("g_lat") or 0.0))
+        g_lon = abs(float(sig.get("g_lon") or 0.0))
+        g_sum = math.sqrt(g_lat * g_lat + g_lon * g_lon)
+        if g_sum > self.peak_g:
+            self.peak_g = g_sum
+        susp_peak = max(act) if act else 0.0
+        score = max(g_lat / CRASH_G_LAT, g_lon / CRASH_G_LON)
+
+        # 判撞主通道：**单帧冲击 vs 近期平均减速**。
+        # 绝对 G 阈值不可靠——遥测的加速度字段量纲/是否有值都待确认，
+        # 而速度是实打实的。重刹车是持续减速（单帧 ≈ 平均），撞墙是一帧之内速度被打掉
+        # （单帧 >> 平均），比值能把两者分开，且完全不依赖加速度的量纲。
+        if self.speed_prev is not None and dt > 1e-4:
+            dv = (self.speed_prev - speed) / dt      # 减速为正
+            if dv > self.peak_dv:
+                self.peak_dv = dv
+                self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed)
+            base = self.dv_avg()
+            if (dv >= CRASH_DV_MIN and dv >= CRASH_DV_RATIO * base
+                    and (now - self.last_crash_t) >= CRASH_REFRACTORY):
+                impulse = min(3.0, dv / max(CRASH_DV_MIN, 1e-6) / 4.0)
+                score = max(score, 1.0 + impulse)
+                self._log_peak("CRASH", dv, g_lat, g_lon, susp_peak, speed)
+            self.dv_hist.append(dv)
+            if len(self.dv_hist) > 6:
+                self.dv_hist.pop(0)
+        self.speed_prev = speed
+
+        if score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
+            self.t_crash = min(1.0, 0.6 + 0.4 * score)
+            self.last_crash_t = now
+            self.n_crashes += 1
+            # 撞上同时补一记 55 Hz 冲击，让触感有「硬物」层
+            if (now - self.last_impact_t) >= IMPACT_REFRACTORY:
+                self.t_impact = min(1.0, self.t_crash)
+                self.last_impact_t = now
+                self.n_impacts += 1
+
+        # 换挡：挡位跳变 → 三连咔哒
+        gear = sig.get("gear")
+        if gear is not None and self.gear_prev is not None and gear != self.gear_prev:
+            self.shift_left = 3
+            self.shift_timer = 0.0
+            self.n_shifts += 1
+        if gear is not None:
+            self.gear_prev = gear
+
+        self.g_lon = float(sig.get("g_lon") or 0.0)
+
+    # ---------------- 波形生成
+
+    def render(self, n):
+        """生成 n 个 3 kHz 立体声帧，返回交错列表 [L,R,L,R,...]。"""
+        out = [0.0] * (n * 2)
+        fs = float(self.fs)
+        c = self.coeff
+        decay_impact = math.exp(-1.0 / (0.075 * fs))    # 75 ms
+        decay_shift = math.exp(-1.0 / (0.018 * fs))     # 18 ms
+        decay_crash = math.exp(-1.0 / (0.40 * fs))      # 400 ms：撞完得有一段持续的重震，不能一闪就没
+        soft_knee = self.limit * 0.85                   # 软膝起点
+        dt = 1.0 / fs
+
+        o = 0
+        peak = self.peak
+        clipped = 0
+        for _ in range(n):
+            # --- 包络平滑
+            if self.t_impact > 0.0:          # 冲击是脉冲：直接点火，之后自己衰减
+                self.e_impact = self.t_impact
+                self.t_impact = 0.0
+            if self.t_crash > 0.0:           # 撞击同理，但衰减更慢、更狠
+                self.e_crash = self.t_crash
+                self.t_crash = 0.0
+            self.e_engine = smooth(self.e_engine, self.t_engine, c)
+            self.e_road[0] = smooth(self.e_road[0], self.t_road[0], c)
+            self.e_road[1] = smooth(self.e_road[1], self.t_road[1], c)
+            self.e_slip = smooth(self.e_slip, self.t_slip, c * 1.6)
+            self.f0 = smooth(self.f0, self.f0_target, c * 0.5)
+
+            # --- 引擎：基频 + 谐波
+            eng = 0.0
+            if self.e_engine > 1e-4 and self.f0 > 1e-3:
+                # 低转速补频：怠速 4 缸约 27 Hz，音圈追不上（只剩机械「噗噗」声，
+                # 也就是停车时的滋啦）。40~60 Hz 区间平滑把基频抬到最多两倍，
+                # 不给音高跳变，但让它落在线圈能跟的频段。
+                f_use = self.f0
+                if f_use < F0_LIFT_HI:
+                    w = (F0_LIFT_HI - f_use) / (F0_LIFT_HI - F0_LIFT_LO)
+                    if w > 1.0:
+                        w = 1.0
+                    f_use = f_use * (1.0 + w)
+                ph = self.phase * 2.0 * math.pi
+                for k in range(1, ENGINE_HARMONICS + 1):
+                    eng += math.sin(ph * k) / (k ** 1.3)
+                eng *= self.e_engine * 0.9
+                self.phase += f_use * dt
+                if self.phase >= 1.0:
+                    self.phase -= 1.0
+            eng = self.lp_engine.process(eng)
+
+            # --- 路面：白噪过低通，左右各自包络
+            nz = self.noise.next()
+            road_l = self.lp_road[0].process(nz) * self.e_road[0] * 3.0
+            road_r = self.lp_road[1].process(-nz) * self.e_road[1] * 3.0
+
+            # --- 打滑：更亮的摩擦噪声 + 25 Hz 颤动
+            sl = self.lp_slip.process(nz * 0.7) * self.e_slip * 2.2
+            trem = 0.6 + 0.4 * math.sin(2.0 * math.pi * 25.0 * dt * self._slip_n)
+            self._slip_n += 1
+
+            # --- 冲击：55 Hz 衰减脉冲
+            imp = 0.0
+            if self.e_impact > 1e-4:
+                self._imp_phase += 55.0 * dt
+                imp = math.sin(2.0 * math.pi * self._imp_phase) * self.e_impact
+                self.e_impact *= decay_impact
+            imp = self.lp_impact.process(imp)
+
+            # --- 撞击：48 Hz 巨震 + 宽噪声，220 ms 衰减，撞上就该压过一切
+            crs = 0.0
+            if self.e_crash > 1e-4:
+                self._crs_phase += 48.0 * dt
+                crs = (math.sin(2.0 * math.pi * self._crs_phase) * 0.72
+                       + self.noise.next() * 0.55) * self.e_crash
+                self.e_crash *= decay_crash
+                if self.e_crash < 1e-3:
+                    self.e_crash = 0.0
+
+            # --- 换挡：三连咔哒
+            shf = 0.0
+            if self.e_shift > 1e-4:
+                self._shf_phase += 72.0 * dt
+                shf = (math.sin(2.0 * math.pi * self._shf_phase) * 0.7
+                       + self.noise.next() * 0.3) * self.e_shift
+                self.e_shift *= decay_shift
+                if self.e_shift < 1e-2:
+                    self.e_shift = 0.0
+            if self.shift_left > 0:
+                self.shift_timer += dt
+                if self.shift_timer >= 0.018:
+                    self.shift_timer = 0.0
+                    self.shift_left -= 1
+                    self.e_shift = 1.0
+
+            # --- 混音
+            # 撞击瞬间把常态层压下去（duck）：只为把撞击推得更响是不够的，
+            # 之前常态就顶在限幅上，撞击加进去只是从 0.99 变成 1.00，手上分不出来。
+            duck = 1.0 - CRASH_DUCK * self.e_crash
+            if duck < 0.2:
+                duck = 0.2
+            base = (W_ENGINE * eng + W_IMPACT * imp + W_SHIFT * shf
+                    + W_SLIP * sl * trem) * duck + W_CRASH * crs
+            l = self.dc[0].process((base + W_ROAD * road_l * duck) * self.gain * MIX_GAIN)
+            r = self.dc[1].process((base + W_ROAD * road_r * duck) * self.gain * MIX_GAIN)
+            # 软膝限幅：0.85 以下完全线性，之上平滑压到 ±limit。
+            # 撞击层必须够狠，但硬削顶会产生新的杂音，所以用 tanh 过渡代替直接切平。
+            if l > soft_knee or l < -soft_knee:
+                l = _soft(l, self.limit, soft_knee)
+                clipped += 1
+            if r > soft_knee or r < -soft_knee:
+                r = _soft(r, self.limit, soft_knee)
+                clipped += 1
+            if abs(l) > peak:
+                peak = abs(l)
+            if abs(r) > peak:
+                peak = abs(r)
+            out[o] = l
+            out[o + 1] = r
+            o += 2
+        self.peak = peak
+        self.n_clipped += clipped
+        return out
+
+
+class TwoPole(object):
+    """两级一阶级联（12 dB/oct）。3 kHz 生成率下必须够陡，
+    否则残留的近奈奎斯特能量会在 ×16 插值时敷衍成 2~4 kHz 的「滋啦」声。"""
+
+    __slots__ = ("s1", "s2")
+
+    def __init__(self, fs, cutoff):
+        self.s1 = OnePole(fs, cutoff)
+        self.s2 = OnePole(fs, cutoff)
+
+    def process(self, x):
+        return self.s2.process(self.s1.process(x))
+
+
+class DcBlock(object):
+    """一阶高通（DC 阻断）。音圈对超低频只能「噗噗」响、跟不动，
+    而包络与冲击会带来慢变偏置，直接把线圈顶偏——既不出震感又出噪声。
+    截止 35 Hz：低于此频段的能量对触觉没贡献，只会烧行程。"""
+
+    __slots__ = ("a", "y", "x1")
+
+    def __init__(self, fs, cutoff=35.0):
+        self.a = 1.0 / (1.0 + 2.0 * math.pi * cutoff / fs)
+        self.y = 0.0
+        self.x1 = 0.0
+
+    def process(self, x):
+        self.y = self.a * (self.y + x - self.x1)
+        self.x1 = x
+        return self.y
+
+
+def upsample(interleaved, factor=UPSAMPLE):
+    """Catmull-Rom 三次插值到 48 kHz。
+
+    线性插值的第一镜像只有约 −13 dB，对噪声类信号会漏出一片 1.5~4 kHz 的沙沙声；
+    三次核在同样倍率下把镜像压到 −40 dB 以下，听感干净得多。
+    """
+    n = len(interleaved) // 2
+    if n < 3:
+        return list(interleaved)
+    left = interleaved[0::2]
+    right = interleaved[1::2]
+    out = [0.0] * (n * factor * 2)
+    for ch, c in ((0, left), (1, right)):
+        o = ch
+        for i in range(n):
+            p0 = c[i - 1] if i > 0 else c[0]
+            p1 = c[i]
+            p2 = c[i + 1] if i + 1 < n else c[-1]
+            p3 = c[i + 2] if i + 2 < n else c[-1]
+            d1 = -p0 + p2
+            d2 = 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+            d3 = -p0 + 3.0 * p1 - 3.0 * p2 + p3
+            two_p1 = 2.0 * p1
+            lo = p1 if p1 < p2 else p2
+            hi = p2 if p1 < p2 else p1
+            for k in range(1, factor + 1):
+                t = k / float(factor)
+                t2 = t * t
+                v = 0.5 * (two_p1 + d1 * t + d2 * t2 + d3 * t2 * t)
+                # 夹在本段两端样本之间：三次核在端点会过冲，过冲会白吃限幅余量
+                if v < lo:
+                    v = lo
+                elif v > hi:
+                    v = hi
+                out[o] = v
+                o += 2
+    return out
+
+
+# ------------------------------------------------------------------ WAV 读写（4 声道：1/2 喇叭，3/4 音圈）
+
+def write_device_wav(path, interleaved_stereo, fs=FS_OUT):
+    """按真实写入格式存：4 声道 16-bit，声道 1/2 静音，3/4 放触觉。"""
+    frames = len(interleaved_stereo) // 2
+    buf = bytearray()
+    for i in range(frames):
+        h = interleaved_stereo[2 * i]
+        hr = interleaved_stereo[2 * i + 1]
+        buf += struct.pack("<hhhh", 0, 0, _s16(h), _s16(hr))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(4)
+        w.setsampwidth(2)
+        w.setframerate(fs)
+        w.writeframes(bytes(buf))
+    return frames
+
+
+def write_preview_wav(path, interleaved_stereo, fs=FS_OUT):
+    """两声道试听版：普通播放器能直接放（4 声道文件的前两声道是静音，听不出东西）。"""
+    frames = len(interleaved_stereo) // 2
+    buf = bytearray()
+    for i in range(frames):
+        buf += struct.pack("<hh", _s16(interleaved_stereo[2 * i]),
+                           _s16(interleaved_stereo[2 * i + 1]))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(fs)
+        w.writeframes(bytes(buf))
+    return frames
+
+
+def _s16(v):
+    x = int(round(v * 32767.0))
+    return 32767 if x > 32767 else (-32768 if x < -32768 else x)
+
+
+def read_device_wav(path):
+    with wave.open(path, "rb") as w:
+        ch = w.getnchannels()
+        n = w.getnframes()
+        raw = w.readframes(n)
+    vals = struct.unpack("<%dh" % (n * ch), raw)
+    return ch, n, vals
+
+
+def goertzel(samples, freq, fs=FS_OUT):
+    """单频功率（不依赖 numpy），用来验基频对不对。"""
+    k = 2.0 * math.cos(2.0 * math.pi * freq / fs)
+    s1 = s2 = 0.0
+    for x in samples:
+        s0 = x + k * s1 - s2
+        s2, s1 = s1, s0
+    return (s1 * s1 + s2 * s2 - k * s1 * s2) / max(1, len(samples)) ** 2
+
+
+# ------------------------------------------------------------------ 离线全链路
+
+def run_offline(seconds=12.0, gain=1.0, path=None, preview=None):
+    """假驾驶数据 → parse → to_signals → 合成 → 4 声道 WAV。不需要手柄/共享内存。"""
+    import mock_patch
+
+    synth = HapticSynth(gain=gain)
+    per_frame = FS_GEN // 60                     # 每帧遥测对应 50 个低率样本
+    total_frames = int(seconds * 60)
+    low = []
+    for i in range(total_frames):
+        t = i / 60.0
+        frame = wt.parse(mock_patch.build_frame(t, i))
+        sig = wt.to_signals(frame, pedal=int(255 * min(1.0, 0.3 + 0.7 * (i % 60) / 60.0)),
+                            brake=0)
+        synth.update(sig, now=i / 60.0)
+        low.extend(synth.render(max(1, per_frame)))
+        if i % 60 == 0 and path is not None:
+            sys.stdout.write(".")
+            sys.stdout.flush()
+    out = upsample(low)
+    stats = {
+        "seconds": len(out) / 2 / FS_OUT,
+        "peak": round(synth.peak, 4),
+        "clipped_samples": synth.n_clipped,
+        "impacts": synth.n_impacts,
+        "shifts": synth.n_shifts,
+        "frames": len(out) // 2,
+    }
+    if path:
+        write_device_wav(path, out)
+    if preview:
+        write_preview_wav(preview, out)
+    return out, stats
+
+
+def analyze(path):
+    ch, n, vals = read_device_wav(path)
+    if ch != 4:
+        print("声道数不对：%d（应为 4）" % ch)
+        return 8
+    spk = [vals[i * 4 + 0] for i in range(n)] + [vals[i * 4 + 1] for i in range(n)]
+    h_l = [vals[i * 4 + 2] / 32768.0 for i in range(n)]
+    h_r = [vals[i * 4 + 3] / 32768.0 for i in range(n)]
+    peak_spk = max((abs(v) for v in spk), default=0)
+    peak_h = max(max(abs(v) for v in h_l), max(abs(v) for v in h_r))
+    rms_h = math.sqrt(sum(v * v for v in h_l) / max(1, n))
+    print("文件：%s" % path)
+    print("  声道数 %d，帧数 %d（%.2f 秒）" % (ch, n, n / float(FS_OUT)))
+    print("  声道 1/2 峰值：%d  %s" % (peak_spk, "OK 静音" if peak_spk == 0 else "!! 不该有内容"))
+    print("  声道 3/4 峰值：%.4f  RMS：%.4f  %s"
+          % (peak_h, rms_h, "OK 有内容" if peak_h > 0.01 else "!! 几乎是静音"))
+    # 主频：在 60~300 Hz 里找能量最大值（引擎基频应落在这里）
+    best = max(range(60, 301, 5), key=lambda f: goertzel(h_l[:min(n, FS_OUT)], f))
+    print("  60~300 Hz 内能量峰：%d Hz（引擎基频应随转速变化）" % best)
+    return 0
+
+
+def selftest():
+    print("B1 合成器自检（零依赖，无需手柄）")
+    synth = HapticSynth()
+    # 静止怠速
+    sig_idle = {"rpm": 900.0, "rpm_max": 8000.0, "rpm_ratio": 0.11, "pedal": 0,
+                "susp": [0.5, 0.5, 0.5, 0.5], "speed_kmh": 0.0,
+                "wheel_speed": [0.0, 0.0, 0.0, 0.0], "gear": 1, "g_lon": 0.0}
+    synth.update(sig_idle, now=0.0)
+    low = synth.render(FS_GEN)
+    print("  怠速 1 秒：基频目标 %.1f Hz，峰值 %.4f" % (synth.f0_target, synth.peak))
+    out = upsample(low)
+    for f in (30, 60, 100, 200):
+        print("    %3d Hz 能量：%.2e" % (f, goertzel(out[:FS_OUT], f)))
+    print("")
+    print("全链路（假驾驶数据 6 秒）：")
+    out2, stats = run_offline(6.0)
+    print("")
+    print("  %s" % stats)
+    return 0
+
+
+def run_device(seconds=0.0, gain=1.0):
+    """真机：共享内存 → 合成 → 写 DualSense 3/4 声道。需要 soundcard。"""
+    try:
+        import numpy  # noqa: F401
+        import soundcard
+    except Exception as exc:            # noqa: BLE001
+        print("设备层不可用：%s" % exc)
+        print("安装：pip install soundcard numpy")
+        return 2
+
+    import haptics_audio as ha
+    spk = ha.find_haptic_endpoint(soundcard)
+    if spk is None:
+        print("没找到 4 声道端点（DualSense 未接 / 未走 USB）。先 python haptics_audio.py --list")
+        return 3
+    print("输出端点：%s（%s 声道）" % (spk.name, spk.channels))
+
+    synth = HapticSynth(gain=gain)
+    reader = wt.ShmReader()
+    shifter = wt.ShiftDetector()
+    t0 = time.monotonic()
+    frames_written = 0
+    last_test = -1e9
+    block = FS_GEN // 60                     # 50 样本 ≈ 16.7 ms，跟遥测同拍
+    # 关键：设备缓冲给到 4 块（约 67 ms）。之前按 16.7 ms 一块喂，主线程一抖就欠载，
+    # 欠载的表现就是「滋啦滋啦」的掉音，同时把震感削掉——缓冲太小是罪魁。
+    device_blocks = 4
+    try:
+        with spk.player(samplerate=FS_OUT, channels=4,
+                        blocksize=block * UPSAMPLE * device_blocks) as play:
+            while True:
+                now = time.monotonic()
+                if TEST_CRASH and (now - last_test) >= 2.5:
+                    synth.fire_crash(1.0)
+                    last_test = now
+                    print("测试撞击：已触发一次（现场听感用）", flush=True)
+                frame = reader.read()
+                if frame is None:
+                    synth.update(None, now)
+                else:
+                    sig = wt.to_signals(frame, *wt.pad_pedals(_pad()))
+                    shifter.update(sig["gear"], now)
+                    synth.update(sig, now)
+                low = synth.render(block)
+                STATUS["crashes"] = synth.n_crashes
+                STATUS["peak_g"] = synth.peak_g
+                STATUS["peak_dv"] = synth.peak_dv
+                up = upsample(low, UPSAMPLE)
+                # 4 声道交错：1/2 静音，3/4 触觉
+                out = []
+                for i in range(0, len(up), 2):
+                    out.extend((0.0, 0.0, up[i], up[i + 1]))
+                play.play(numpy.asarray(out, dtype=numpy.float32).reshape(-1, 4),
+                          samplerate=FS_OUT)
+                frames_written += block
+                if seconds and (now - t0) >= seconds:
+                    break
+    except KeyboardInterrupt:
+        pass
+    dur = max(1e-6, time.monotonic() - t0)
+    print("结束：%.1f 秒，冲击 %d 次，换挡 %d 次，峰值 %.3f"
+          % (dur, synth.n_impacts, synth.n_shifts, synth.peak))
+    reader.close()
+    return 0
+
+
+_DPAD = None
+
+
+def _pad():
+    """真机模式下的手柄对象；没有 pydualsense 时返回空壳（踏板视为 0）。"""
+    global _DPAD
+    if _DPAD is not None:
+        return _DPAD
+    try:
+        import pydualsense
+        _DPAD = pydualsense.pydualsense()
+        _DPAD.init()
+    except Exception:                   # noqa: BLE001
+
+        class _Stub(object):
+            class state(object):
+                R2 = 0
+                L2 = 0
+        _DPAD = _Stub()
+    return _DPAD
+
+
+def main():
+    ap = argparse.ArgumentParser(description="DualSense 音圈触觉（B1 遥测合成）")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--wav", metavar="路径", help="离线生成 4 声道 WAV")
+    ap.add_argument("--preview", metavar="路径", help="同时导出两声道试听版 WAV")
+    ap.add_argument("--analyze", metavar="路径", help="验证 WAV：1/2 静音、3/4 有内容")
+    ap.add_argument("--device", action="store_true", help="真机写音圈（需 soundcard）")
+    ap.add_argument("-s", "--seconds", type=float, default=12.0)
+    ap.add_argument("--gain", type=float, default=1.0)
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+    if args.analyze:
+        return analyze(args.analyze)
+    if args.device:
+        return run_device(0.0 if args.seconds <= 0 else args.seconds, gain=args.gain)
+    if args.wav:
+        out, stats = run_offline(args.seconds, gain=args.gain, path=args.wav,
+                                 preview=args.preview)
+        print("")
+        print("已写 %s：%s" % (args.wav, stats))
+        if args.preview:
+            print("试听版：%s（两声道，普通播放器能直接放）" % args.preview)
+        return 0
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
