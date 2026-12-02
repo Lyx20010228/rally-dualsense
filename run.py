@@ -80,6 +80,27 @@ def calculate(sim, state, sig, now):
             sim.effect_for_l2(state, sig["brake"], now))
 
 
+def probe_devices():
+    """真实探测硬件：库能导入不等于手柄插着，发布物必须区分这两件事。"""
+    pad = "未检测到"
+    try:
+        import hid
+        if hid.enumerate(vendor_id=0x054C, product_id=0x0CE6):
+            pad = "已连接"
+    except Exception:
+        pad = "无法探测（hid 不可用）"
+    spk = "未找到"
+    try:
+        import soundcard as sc
+        for cand in sc.all_speakers():
+            if "dualsense" in cand.name.lower():
+                spk = f"已找到（{cand.name}，{cand.channels} ch）"
+                break
+    except Exception:
+        spk = "无法探测（soundcard 不可用）"
+    return f"手柄={pad}，音圈端点={spk}"
+
+
 def selftest():
     pad_library, audio_ready = load_outputs()
     sim = load_effects(pad_library)
@@ -89,7 +110,8 @@ def selftest():
     print(f"参数表：油门阻力={sim.THROTTLE_BASELINE}~{sim.THROTTLE_MAX_FORCE}，"
           f"刹车阻力={sim.BRAKE_BASELINE}~{sim.BRAKE_MAX_FORCE}，"
           f"换挡={sim.SHIFT_MS:g} 毫秒，打滑={sim.SLIP_PULSE_HZ} Hz，ABS={sim.ABS_HZ} Hz")
-    print(f"输出依赖：手柄={'可用' if pad_library else '跳过'}，音圈={'可用' if audio_ready else '跳过'}")
+    print(f"输出依赖：手柄库={'可用' if pad_library else '跳过'}，音圈库={'可用' if audio_ready else '跳过'}")
+    print(f"设备探测：{probe_devices()}")
     print(f"构建标记：{hs.BUILD}")
     print("自检通过：未连接设备，未打开共享内存")
     return 0

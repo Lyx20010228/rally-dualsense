@@ -190,3 +190,21 @@ class TestGrace(unittest.TestCase):
         self.assertTrue(done)
         self.assertGreaterEqual(spent, 0.5, "宽限没走完就返回了")
         self.assertLess(spent, 3.0, "宽限之后还在多等")
+
+class TestSelftestProbe(unittest.TestCase):
+    """自检必须区分「库打包进来了」和「硬件真的接着」。"""
+
+    def test_probe_never_raises_and_names_both(self):
+        import run
+        out = run.probe_devices()
+        self.assertIn("手柄=", out)
+        self.assertIn("音圈端点=", out)
+
+    def test_selftest_wording_separates_library_from_hardware(self):
+        import io as _io, contextlib, run
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run.selftest()
+        text = buf.getvalue()
+        self.assertIn("手柄库=", text, "不能再把库可用写成手柄可用")
+        self.assertIn("设备探测：", text)
