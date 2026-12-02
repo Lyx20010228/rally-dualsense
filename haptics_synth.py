@@ -54,9 +54,10 @@ W_ROAD = 0.600
 W_SLIP = 0.700
 W_IMPACT = 0.500
 W_SHIFT = 1.60
-SHIFT_CLICKS = 5
+SHIFT_CLICKS = 5          # 换挡咔哒次数：5 × 12 ms = 60 ms，压过常态层要够长
 SHIFT_CLICK_GAP = 0.012   # 12 ms：调制约 83 Hz，避开音圈推不动的 40 Hz 以下区间
-SHIFT_CLICK_DECAY = 0.06  # 单个咔哒的衰减时间常数（秒）      # 换挡咔哒次数：5 × 20ms = 100ms，压过常态层要够长0
+# 单个咔哒的衰减由 render() 里的 decay_shift 控制（25 ms），不要再加同名常量：
+# 此前这里有过一个从没被引用的 SHIFT_CLICK_DECAY = 0.06，与文档的 25 ms 对不上。
 MIX_GAIN = 0.32          # 总线增益：常态必须留出动态余量（此前 0.55 让常态就顶到限幅，撞击再狠也听不出差别）
 
 # 真机运行时由合成线程定时刷新的观测值，供状态行显示（标定撞击阈值要用）
@@ -759,6 +760,7 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
     t0 = time.monotonic()
     frames_written = 0
     last_test = -1e9
+    frame_cursor = None                      # 单调时间戳游标：每帧按 pdt 前进，不倒退、不压缩
     block = FS_GEN // 60                     # 50 样本 ≈ 16.7 ms，跟遥测同拍
     # 关键：设备缓冲给到 4 块（约 67 ms）。之前按 16.7 ms 一块喂，主线程一抖就欠载，
     # 欠载的表现就是「滋啦滋啦」的掉音，同时把震感削掉——缓冲太小是罪魁。
@@ -772,13 +774,41 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
                     synth.fire_crash(1.0)
                     last_test = now
                     print("测试撞击：已触发一次（现场听感用）", flush=True)
-                frame = reader.read()
-                if frame is None:
+                # 帧槽可能一次攒了多帧（主循环 60 Hz 读 79.8 Hz 的源，一轮排空几包）。
+                # 只取最新一帧会把中间帧的换挡与撞击丢掉——瞬时事件没有第二次机会。
+                drain_fn = getattr(reader, "drain", None)
+                batch = drain_fn() if callable(drain_fn) else None
+                if not isinstance(batch, (list, tuple)):
+                    batch = None
+                if batch is None:
+                    frame = reader.read()
+                    batch = [] if frame is None else [frame]
+                if not batch:
                     synth.update(None, now)
+                    frame_cursor = None
                 else:
-                    sig = tm.to_signals(frame, *wt.pad_pedals(_pad()))
-                    shifter.update(sig["gear"], now)
-                    synth.update(sig, now)
+                    # 一批可能攒了多帧（主循环 60 Hz 读 79.8 Hz 的源，一轮排空几包）。
+                    # 用单调游标给每帧派时间戳，间隔恒为真实遥测周期 pdt：
+                    #   · 整批共用一个 now → dt 撞到 1 ms 下限；
+                    #   · 按 now 均分 → 积压时 dt 被压到 4 ms；
+                    #   · 从 now 往前倒推 → 跨批时间倒流。
+                    # 这三种都会把 |Δsusp|/dt 与 Δspeed/dt 放大数倍，
+                    # 实测把低速过坎（车速 20 km/h、susp_rate 30~78）误判成撞墙 11 次。
+                    pdt = getattr(reader, "packet_dt", 0.0)
+                    pdt = float(pdt) if isinstance(pdt, (int, float)) else 0.0
+                    if pdt <= 0.0:
+                        times = [now] * len(batch)
+                    else:
+                        if frame_cursor is None or frame_cursor < now - 1.0:
+                            frame_cursor = now - (len(batch) - 1) * pdt
+                        times = []
+                        for _ in batch:
+                            times.append(frame_cursor)
+                            frame_cursor += pdt
+                    for frame, t_i in zip(batch, times):
+                        sig = tm.to_signals(frame, *wt.pad_pedals(_pad()))
+                        shifter.update(sig["gear"], t_i)
+                        synth.update(sig, t_i)
                 low = synth.render(block)
                 STATUS["crashes"] = synth.n_crashes
                 STATUS["peak_g"] = synth.peak_g

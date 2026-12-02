@@ -197,26 +197,40 @@ class Pedals:
 
 
 class FrameSlot:
-    """主循环与音圈线程共用的最新一帧。
+    """主循环与音圈线程共用的帧队列。
 
     UDP 端口只能被一个 socket 绑定，两个 UdpReader 会争抢 20777：
     后建的那个直接 OSError，音圈整条线静音（实测症状就是手柄不震、
     撞墙与路面全无反馈）。所以主循环独占 reader，音圈从这里取。
-    读取不清空——音圈的音频块比 80 Hz 遥测慢，清空会让它频繁拿到
-    None 而渐弱。
+
+    存的是队列而不是最新一帧：主循环 60 Hz 读 79.8 Hz 的源，一轮会排空
+    几包，只留最后一帧会让中间帧里的换挡与撞击被直接覆盖——那是瞬时事件，
+    错过就不会再出现。read() 仍保留给只看状态的调用方；音圈走 drain()。
     """
 
-    def __init__(self):
+    packet_dt = 1.0 / 79.8   # DR2 遥测间隔，音圈按它还原一批帧各自的时间戳
+
+    def __init__(self, maxlen=32):
         self._lock = threading.Lock()
-        self._frame = None
+        self._frames = deque(maxlen=maxlen)
 
     def put(self, frame):
         with self._lock:
-            self._frame = frame
+            self._frames.append(frame)
 
     def read(self):
+        """取最新一帧，不清空队列（兼容只看状态的调用方）。"""
         with self._lock:
-            return self._frame
+            return self._frames[-1] if self._frames else None
+
+    def drain(self):
+        """取走全部待处理帧，按到达顺序返回；空则返回空列表。"""
+        with self._lock:
+            if not self._frames:
+                return []
+            out = list(self._frames)
+            self._frames.clear()
+            return out
 
 
 class AudioEndpoint:
