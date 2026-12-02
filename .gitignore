@@ -17,3 +17,6 @@ PhysXCooking64_s_org.dll
 .venv/
 venv/
 .env
+
+# 打包产物与发布附件
+release/
