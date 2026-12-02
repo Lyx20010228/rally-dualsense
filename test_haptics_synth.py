@@ -15,8 +15,19 @@ import math
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import haptics_synth as hs
+
+
+def setUpModule():
+    # 本文件里的合成遥测一律写临时目录，不污染真机日志。
+    log_dir = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(log_dir.cleanup)
+    log_location = patch.object(hs, "__file__", os.path.join(log_dir.name, "haptics_synth.py"))
+    log_location.start()
+    unittest.addModuleCleanup(log_location.stop)
 
 
 def sig(**kw):
@@ -388,6 +399,95 @@ class TestCrash(unittest.TestCase):
         for i in range(10):
             s.update(sig(speed_kmh=60.0, g_lat=4.0), now=0.02 * i)
         self.assertEqual(s.n_crashes, 1)
+
+
+class TestCrashTransient(unittest.TestCase):
+    def test_envelopes_end_within_400_ms(self):
+        s = hs.HapticSynth()
+        s.fire_crash()
+        s.render(1)
+        self.assertGreater(s.e_crash, 0.99)
+        s.render(round(s.fs * 0.075) - 1)
+        self.assertAlmostEqual(s.e_crash, math.exp(-1.0), places=8)
+        s.render(round(s.fs * (0.400 - 0.075)))
+        self.assertEqual(s.e_crash, 0.0)
+        self.assertEqual(s.e_crash_hi, 0.0)
+
+    def test_transient_has_30_ms_onset_boost(self):
+        s = hs.HapticSynth(seed=777, gain=0.1)
+        s.fire_crash()
+        out = s.render(1)
+        self.assertGreater(s.e_crash_hi, 0.0)
+        self.assertAlmostEqual(s.e_crash_hi, math.exp(-1.0 / (0.020 * s.fs)))
+        out += s.render(90)  # 90 boosted samples at 3 kHz, then the first unboosted sample
+
+        noise = hs.Noise(777)
+        dc = hs.DcBlock(s.fs)
+        for i, actual in enumerate(out[0::2]):
+            with self.subTest(sample=i):
+                noise.next()  # shared generator's road/slip draw
+                t = i / s.fs
+                phase_t = (i + 1) / s.fs
+                low = 0.85 * math.sin(math.tau * 75 * phase_t) * math.exp(-t / 0.075)
+                high = (0.60 * math.sin(math.tau * 110 * phase_t) + 0.70 * noise.next())
+                high *= math.exp(-t / 0.020) * (1.5 if i < 90 else 1.0)
+                self.assertAlmostEqual(actual, dc.process(0.32 * 0.1 * 3.20 * (low + high)))
+
+    def test_hard_dv_bypasses_high_base(self):
+        for dv, expected in ((130.0, 1), (100.0, 0), (20.0, 0)):
+            with self.subTest(dv=dv):
+                s = hs.HapticSynth()
+                s.update(sig(speed_kmh=120.0), now=0.0)
+                s.dv_hist = [80.0] * 6  # old ratio gate would require dv >= 160
+                s.update(sig(speed_kmh=120.0 - dv * 3.6 * 0.02), now=0.02)
+                self.assertEqual(s.n_crashes, expected)
+
+    def test_two_hard_hits_half_second_apart(self):
+        s = hs.HapticSynth()
+        s.update(sig(speed_kmh=120.0), now=0.0)
+        s.update(sig(speed_kmh=110.0), now=0.02)
+        self.assertEqual(s.n_crashes, 1)
+        s.render(1)
+        self.assertGreater(s.e_crash_hi, 0.0)
+        s.update(sig(speed_kmh=100.0), now=0.04)  # inside refractory: must not retrigger
+        self.assertEqual(s.n_crashes, 1)
+        s.render(round(0.5 * s.fs) - 1)
+        self.assertEqual((s.e_crash, s.e_crash_hi), (0.0, 0.0))
+        s.update(sig(speed_kmh=100.0), now=0.50)
+        s.update(sig(speed_kmh=90.0), now=0.52)
+        self.assertEqual(s.n_crashes, 2)
+        s.render(1)
+        self.assertGreater(s.e_crash_hi, 0.0)
+
+    def test_dv_logs_non_peaks_with_per_second_limit_and_split_files(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(hs, "__file__", tmp + "/synth.py"):
+            s = hs.HapticSynth()
+            speed = 80.0  # m/s
+            s.update(sig(speed_kmh=speed * 3.6), now=0.0)
+            with patch.object(hs, "TEST_CRASH", True):
+                speed -= 2000.0 * 0.02
+                s.update(sig(speed_kmh=speed * 3.6), now=0.02)
+            self.assertFalse((Path(tmp) / "crash_peaks.log").exists())
+
+            with patch.object(hs, "TEST_CRASH", False):
+                then = 0.02
+                for now, dv in ((0.04, 29.0), (0.06, 40.0), (0.08, 35.0),
+                                (0.10, 32.0), (0.60, 0.0), (1.01, 31.0)):
+                    speed -= dv * (now - then)
+                    s.update(sig(speed_kmh=speed * 3.6), now=now)
+                    then = now
+            self.assertAlmostEqual(s.peak_dv, 2000.0)
+
+            header = r"^# session start \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"
+            for name, expected in (("crash_peaks_selftest.log", [2000.0]),
+                                   ("crash_peaks.log", [40.0, 35.0, 31.0])):
+                with self.subTest(log=name):
+                    lines = (Path(tmp) / name).read_text(encoding="utf-8").splitlines()
+                    self.assertRegex(lines[0], header)
+                    self.assertFalse(any(line.startswith("# session start") for line in lines[1:]))
+                    dv_lines = [float(line.split("dv=")[1].split()[0])
+                                for line in lines if line.startswith("dv ")]
+                    self.assertEqual(dv_lines, expected)
 
 
 class TestIdleLift(unittest.TestCase):

@@ -23,6 +23,8 @@ logic above does not change.
 import os, sys, time
 from pydualsense import pydualsense, TriggerModes
 
+TRIGGER_FORCE_SCALE = 0.70
+
 # ---- R2 throttle resistance (raw 0..255 domain) ----
 ACCEL_DEADZONE     = 50      # ignore pedal byte below this
 THROTTLE_BASELINE  = 1       # force at deadzone exit
@@ -139,7 +141,18 @@ class Engine:
         return accel, rpm, rpm_ratio
 
 
+def _scale_force(force):
+    """Scale only p1 (resistance or vibration amplitude), not p0."""
+    return max(0, min(255, int(force * TRIGGER_FORCE_SCALE)))
+
+
 def effect_for_r2(state, accel, rpm_ratio, now):
+    """Return (mode, p0, scaled force byte, tag) for the throttle trigger."""
+    mode, p0, force, tag = _raw_effect_for_r2(state, accel, rpm_ratio, now)
+    return mode, p0, _scale_force(force), tag
+
+
+def _raw_effect_for_r2(state, accel, rpm_ratio, now):
     """Return (mode, p0, p1, tag). Priority: shift > slip > redline > throttle.
 
     state 需要 shift_until / rev_until；可选的 slip=True 表示车轮在打滑
@@ -168,12 +181,15 @@ def effect_for_l2(state, brake, now):
     """
     force = ramp(brake, BRAKE_DEADZONE, BRAKE_BASELINE,
                  BRAKE_MAX_FORCE, BRAKE_CURVE, WALL_AT)
+    tag = "BRAKE"
     if getattr(state, "lock", False) and (brake >= BRAKE_DEADZONE
                                           or not ABS_REQUIRES_BRAKE):
         if pulse_high(now, ABS_HZ, ABS_DUTY):
-            return MODE_RIGID, 0, force, "ABS"
-        return MODE_RIGID, 0, max(2.0, force * ABS_RELEASE_RATIO), "ABS_REL"
-    return MODE_RIGID, 0, force, "BRAKE"
+            tag = "ABS"
+        else:
+            force = max(2.0, force * ABS_RELEASE_RATIO)
+            tag = "ABS_REL"
+    return MODE_RIGID, 0, _scale_force(force), tag
 
 
 def apply_effect(trig, mode, p0, p1):

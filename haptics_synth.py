@@ -67,12 +67,13 @@ SLIP_EXCESS_MS = 2.5     # 轮速超车速多少 m/s 算打滑
 # 撞击（撞墙/撞树）：横向或纵向大 G、或速度骤降，任一命中即算一次撞击
 CRASH_G_LAT = 2.0        # 横向加速度（g）：WRC 过弯极限约 1.5 g，留余量
 CRASH_G_LON = 2.6        # 纵向加速度（g）：重刹车约 1.5 g，不许误触
-CRASH_DV = 25.0          # 速度骤降率（m/s²）：判断"绝对剧烈"用，也是日志口径
+CRASH_DV = 25.0          # 保留旧的减速率观察参考值（m/s²）
 CRASH_DV_MIN = 60.0      # 真撞实测 184~573 m/s²，常态行驶 <=14，下限抬到 60 留足余量
-CRASH_DV_RATIO = 2.0     # 且必须明显高于近期平均减速（重刹车是持续减速，比值接近 1）
-CRASH_REFRACTORY = 0.8   # 撞击不应期（秒）
+CRASH_DV_RATIO = 2.0     # 普通速度骤降必须明显高于近期平均减速
+CRASH_DV_HARD = 120.0    # 猛烈骤降直接判撞，不走比值门槛
+CRASH_REFRACTORY = 0.45  # 撞击不应期（秒）
 CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
-W_CRASH = 2.60           # 撞击层权重：常态压下去之后，撞击要明显跳起来
+W_CRASH = 3.20           # 撞击层权重：短震也要明显压过常态
 CRASH_DUCK = 0.85        # 撞击瞬间把其他层压掉的比例（让撞击在音色上也突出，不只是更响）
 
 BUILD = "2026-12-02i"    # 构建标记：启动时打印，用来确认跑的是哪个版本
@@ -138,13 +139,17 @@ def _soft(x, limit, knee):
 def _log_path():
     """极值日志落盘位置：exe/脚本所在目录（打包后 sys.executable 指向 exe）。"""
     base = sys.executable if getattr(sys, "frozen", False) else __file__
-    return os.path.join(os.path.dirname(os.path.abspath(base)), "crash_peaks.log")
+    name = "crash_peaks_selftest.log" if TEST_CRASH else "crash_peaks.log"
+    return os.path.join(os.path.dirname(os.path.abspath(base)), name)
 
 
 # ------------------------------------------------------------------ 合成器
 
 class HapticSynth(object):
     """遥测 → 音圈波形。update() 喂 60 Hz 遥测，render() 出 3 kHz 立体声。"""
+
+    # 保留原有实例字典，仅给新增的瞬态状态分配槽位。
+    __slots__ = ("__dict__", "__weakref__", "e_crash_hi", "crash_hi_t", "_crs_hi_phase")
 
     def __init__(self, fs=FS_GEN, cylinders=CYLINDERS, seed=20261202,
                  cutoff_engine=300.0, cutoff_road=110.0, cutoff_slip=170.0,
@@ -179,7 +184,10 @@ class HapticSynth(object):
         self.e_slip = 0.0
         self.e_impact = 0.0
         self.e_crash = 0.0
+        self.e_crash_hi = 0.0
+        self.crash_hi_t = 0.0
         self._crs_phase = 0.0
+        self._crs_hi_phase = 0.0
         self.e_shift = 0.0
 
         self.phase = 0.0          # 引擎相位
@@ -204,6 +212,7 @@ class HapticSynth(object):
         self.n_crashes = 0
         self.peak_g = 0.0        # 观测到的最大合成 G（标定用）
         self.peak_dv = 0.0       # 观测到的最大减速（m/s²，标定用）
+        self._dv_log_window = {}  # 各模式独立保存 (秒, 已写行数)
         self.speed_prev = None
         self.dv_hist = []        # 最近几帧的减速率，用于算"近期平均"，是判撞的基线
         self.last_crash_t = -1e9
@@ -222,17 +231,26 @@ class HapticSynth(object):
             return 1.0
         return sum(self.dv_hist) / float(len(self.dv_hist))
 
-    def _log_peak(self, kind, dv, g_lat, g_lon, susp_rate, speed):
-        """把观测到的极值写进日志（撞墙阈值只能靠真机数据标定）。
-
-        日志落在程序目录，真机跑一轮就能拿到「游戏到底给了什么数值」。
-        """
+    def _log_peak(self, kind, dv, g_lat, g_lon, susp_rate, speed, now):
+        """记录标定数据；每个模式的 dv 样本每秒最多两条，撞击事件不受此限。"""
+        mode = TEST_CRASH
+        if kind == "dv":
+            second = math.floor(now)
+            prev_second, count = self._dv_log_window.get(mode, (None, 0))
+            if second != prev_second:
+                count = 0
+            if count >= 2:
+                return
         try:
             with open(_log_path(), "a", encoding="utf-8") as fp:
+                if fp.tell() == 0:
+                    fp.write(time.strftime("# session start %Y-%m-%d %H:%M:%S\n"))
                 fp.write("%s t=%.3f dv=%.1f g_lat=%.2f g_lon=%.2f susp_rate=%.2f speed=%.1f\n"
-                         % (kind, time.monotonic(), dv, g_lat, g_lon, susp_rate, speed * 3.6))
-        except Exception:
-            pass
+                         % (kind, now, dv, g_lat, g_lon, susp_rate, speed * 3.6))
+        except OSError:
+            return
+        if kind == "dv":
+            self._dv_log_window[mode] = (second, count + 1)
 
     # ---------------- 遥测输入
 
@@ -281,7 +299,7 @@ class HapticSynth(object):
                 self.t_crash = max(self.t_crash, 0.85)
                 self.last_crash_t = now
                 self.n_crashes += 1
-                self._log_peak("SUSP", 0.0, 0.0, 0.0, max(act), speed)
+                self._log_peak("SUSP", 0.0, 0.0, 0.0, max(act), speed, now)
         self.susp_prev = list(susp)
 
         # 打滑：轮速 − 车速 的超出量
@@ -308,13 +326,14 @@ class HapticSynth(object):
             dv = (self.speed_prev - speed) / dt      # 减速为正
             if dv > self.peak_dv:
                 self.peak_dv = dv
-                self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed)
+            if dv >= CRASH_DV_MIN * 0.5:
+                self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed, now)
             base = self.dv_avg()
-            if (dv >= CRASH_DV_MIN and dv >= CRASH_DV_RATIO * base
+            if ((dv >= CRASH_DV_HARD or (dv >= CRASH_DV_MIN and dv >= CRASH_DV_RATIO * base))
                     and (now - self.last_crash_t) >= CRASH_REFRACTORY):
                 impulse = min(3.0, dv / max(CRASH_DV_MIN, 1e-6) / 4.0)
                 score = max(score, 1.0 + impulse)
-                self._log_peak("CRASH", dv, g_lat, g_lon, susp_peak, speed)
+                self._log_peak("CRASH", dv, g_lat, g_lon, susp_peak, speed, now)
             self.dv_hist.append(dv)
             if len(self.dv_hist) > 6:
                 self.dv_hist.pop(0)
@@ -350,7 +369,8 @@ class HapticSynth(object):
         c = self.coeff
         decay_impact = math.exp(-1.0 / (0.075 * fs))    # 75 ms
         decay_shift = math.exp(-1.0 / (0.018 * fs))     # 18 ms
-        decay_crash = math.exp(-1.0 / (0.40 * fs))      # 400 ms：撞完得有一段持续的重震，不能一闪就没
+        decay_crash = math.exp(-1.0 / (0.075 * fs))    # 75 ms 低频体
+        decay_crash_hi = math.exp(-1.0 / (0.020 * fs)) # 20 ms 高频瞬态
         soft_knee = self.limit * 0.85                   # 软膝起点
         dt = 1.0 / fs
 
@@ -362,8 +382,9 @@ class HapticSynth(object):
             if self.t_impact > 0.0:          # 冲击是脉冲：直接点火，之后自己衰减
                 self.e_impact = self.t_impact
                 self.t_impact = 0.0
-            if self.t_crash > 0.0:           # 撞击同理，但衰减更慢、更狠
-                self.e_crash = self.t_crash
+            if self.t_crash > 0.0:           # 低频体与高频瞬态同时点火
+                self.e_crash = self.e_crash_hi = self.t_crash
+                self.crash_hi_t = 0.030
                 self.t_crash = 0.0
             self.e_engine = smooth(self.e_engine, self.t_engine, c)
             self.e_road[0] = smooth(self.e_road[0], self.t_road[0], c)
@@ -410,15 +431,26 @@ class HapticSynth(object):
                 self.e_impact *= decay_impact
             imp = self.lp_impact.process(imp)
 
-            # --- 撞击：48 Hz 巨震 + 宽噪声，220 ms 衰减，撞上就该压过一切
+            # --- 撞击：低频体提供重击，高频瞬态提供短促起音。
             crs = 0.0
-            if self.e_crash > 1e-4:
-                self._crs_phase += 48.0 * dt
-                crs = (math.sin(2.0 * math.pi * self._crs_phase) * 0.72
-                       + self.noise.next() * 0.55) * self.e_crash
+            if self.e_crash > 0.0:
+                self._crs_phase = (self._crs_phase + 75.0 * dt) % 1.0
+                crs = math.sin(2.0 * math.pi * self._crs_phase) * 0.85 * self.e_crash
                 self.e_crash *= decay_crash
-                if self.e_crash < 1e-3:
+                if self.e_crash < 8e-3:
                     self.e_crash = 0.0
+            if self.e_crash_hi > 0.0:
+                self._crs_hi_phase = (self._crs_hi_phase + 110.0 * dt) % 1.0
+                hi = (math.sin(2.0 * math.pi * self._crs_hi_phase) * 0.60
+                      + self.noise.next() * 0.70) * self.e_crash_hi
+                crs += hi * (1.5 if self.crash_hi_t > 0.0 else 1.0)
+                self.e_crash_hi *= decay_crash_hi
+                if self.e_crash_hi < 1e-2:
+                    self.e_crash_hi = 0.0
+            if self.crash_hi_t > 0.0:
+                self.crash_hi_t -= dt
+                if self.crash_hi_t < 1e-12:  # 消除浮点余量，避免多增强一帧
+                    self.crash_hi_t = 0.0
 
             # --- 换挡：三连咔哒
             shf = 0.0

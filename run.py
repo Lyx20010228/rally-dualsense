@@ -28,25 +28,26 @@ class OfflineTriggerModes(IntFlag):
     Pulse_B = 0x06
 
 
-def load_effects(pad_library=None):
+def load_effects(pad_library=None, *, trigger_scale=None):
     if pad_library is not None:
         import simulate
-        return simulate
-
-    # 只给手感模块提供模式常量；不导入真库，也不伪造手柄设备。
-    shim = ModuleType("pydualsense")
-    shim.TriggerModes = OfflineTriggerModes
-    shim.pydualsense = None
-    original = sys.modules.get("pydualsense")
-    sys.modules["pydualsense"] = shim
-    try:
-        import simulate
-        return simulate
-    finally:
-        if original is None:
-            sys.modules.pop("pydualsense", None)
-        else:
-            sys.modules["pydualsense"] = original
+    else:
+        # 只给手感模块提供模式常量；不导入真库，也不伪造手柄设备。
+        shim = ModuleType("pydualsense")
+        shim.TriggerModes = OfflineTriggerModes
+        shim.pydualsense = None
+        original = sys.modules.get("pydualsense")
+        sys.modules["pydualsense"] = shim
+        try:
+            import simulate
+        finally:
+            if original is None:
+                sys.modules.pop("pydualsense", None)
+            else:
+                sys.modules["pydualsense"] = original
+    if trigger_scale is not None:
+        simulate.TRIGGER_FORCE_SCALE = trigger_scale
+    return simulate
 
 
 def load_outputs():
@@ -101,15 +102,20 @@ def probe_devices():
     return f"手柄={pad}，音圈端点={spk}"
 
 
-def selftest():
+def print_trigger_parameters(sim):
+    print(f"参数表：油门阻力={sim.THROTTLE_BASELINE}~{sim.THROTTLE_MAX_FORCE}，"
+          f"刹车阻力={sim.BRAKE_BASELINE}~{sim.BRAKE_MAX_FORCE}，"
+          f"换挡={sim.SHIFT_MS:g} 毫秒，打滑={sim.SLIP_PULSE_HZ} Hz，ABS={sim.ABS_HZ} Hz，"
+          f"扳机力度 {sim.TRIGGER_FORCE_SCALE:.0%}", flush=True)
+
+
+def selftest(*, trigger_scale=None):
     pad_library, audio_ready = load_outputs()
-    sim = load_effects(pad_library)
+    sim = load_effects(pad_library, trigger_scale=trigger_scale)
     print("模块导入通过：wrc_telemetry、simulate、haptics_synth、haptics_audio、mock_patch")
     print(f"参数表：HID={HZ} Hz，常驻（无新遥测帧不退出），"
           f"音圈采样率={hs.FS_GEN}/{hs.FS_OUT} Hz，输出声道=3/4")
-    print(f"参数表：油门阻力={sim.THROTTLE_BASELINE}~{sim.THROTTLE_MAX_FORCE}，"
-          f"刹车阻力={sim.BRAKE_BASELINE}~{sim.BRAKE_MAX_FORCE}，"
-          f"换挡={sim.SHIFT_MS:g} 毫秒，打滑={sim.SLIP_PULSE_HZ} Hz，ABS={sim.ABS_HZ} Hz")
+    print_trigger_parameters(sim)
     print(f"输出依赖：手柄库={'可用' if pad_library else '跳过'}，音圈库={'可用' if audio_ready else '跳过'}")
     print(f"设备探测：{probe_devices()}")
     print(f"构建标记：{hs.BUILD}")
@@ -117,8 +123,9 @@ def selftest():
     return 0
 
 
-def dry_run(seconds, gain):
-    sim = load_effects()
+def dry_run(seconds, gain, *, trigger_scale=None):
+    sim = load_effects(trigger_scale=trigger_scale)
+    print_trigger_parameters(sim)
     state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
     synth = hs.HapticSynth(gain=gain)
     # 时间以两倍速扫过假驾驶场景，8 秒的 60 Hz 样本能覆盖第 13 秒后的重刹。
@@ -312,13 +319,14 @@ def status_worker(pending, stop):
             return
 
 
-def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False):
+def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None):
     if exit_with_game:
         import launcher
 
     print(f"WRC7-DualSense 构建 {hs.BUILD}（撞击/触觉已启用）", flush=True)
     pad_library, audio_ready = load_outputs()
-    sim = load_effects(pad_library)
+    sim = load_effects(pad_library, trigger_scale=trigger_scale)
+    print_trigger_parameters(sim)
     pad = None
     audio_thread = None
     stop = threading.Event()
@@ -443,14 +451,18 @@ def main():
     parser.add_argument("-s", "--seconds", type=float)
     parser.add_argument("--wait", type=float, default=0.0)
     parser.add_argument("--gain", type=float, default=1.60)
+    parser.add_argument("--trigger-scale", type=float, default=0.70)
     parser.add_argument("--idle-exit", type=float, default=0.0)
     parser.add_argument("--test-crash", action="store_true")
     parser.add_argument("--exit-with-game", action="store_true")
     args = parser.parse_args()
+    if not 0.0 <= args.trigger_scale <= 1.0:
+        parser.error("扳机力度缩放无效")
     if args.help:
         print("用法：run.py [--dry-run | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
-              " [--idle-exit 秒数] [--test-crash] [--exit-with-game]\n"
+              " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
+              "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，默认 0.70）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
@@ -477,11 +489,11 @@ def main():
         hs.TEST_CRASH = True
         print("测试模式：每 2.5 秒凭空触发一次撞击震动，用于确认撞击层到底有没有出声。", flush=True)
     if args.selftest:
-        return selftest()
+        return selftest(trigger_scale=args.trigger_scale)
     if args.dry_run:
-        return dry_run(seconds, args.gain)
+        return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale)
     return live(seconds, args.gain, args.wait, args.idle_exit,
-                exit_with_game=args.exit_with_game)
+                exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale)
 
 
 if __name__ == "__main__":

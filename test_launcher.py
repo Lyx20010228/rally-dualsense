@@ -133,14 +133,15 @@ class TestRunWiring(unittest.TestCase):
 
         seen = {}
 
-        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False):
+        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None):
             seen["exit_with_game"] = exit_with_game
             seen["seconds"] = seconds
+            seen["trigger_scale"] = trigger_scale
             return 0
 
         old_live, old_argv = run.live, sys.argv
         run.live = fake_live
-        sys.argv = ["run.py", "--exit-with-game", "-s", "3"]
+        sys.argv = ["run.py", "--exit-with-game", "-s", "3", "--trigger-scale", "0.5"]
         try:
             rc = run.main()
         finally:
@@ -148,6 +149,7 @@ class TestRunWiring(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(seen.get("exit_with_game"), "--exit-with-game 没传到 live()")
         self.assertEqual(seen.get("seconds"), 3)
+        self.assertEqual(seen.get("trigger_scale"), 0.5)
 
     def test_default_keeps_running_forever(self):
         import sys
@@ -155,7 +157,7 @@ class TestRunWiring(unittest.TestCase):
 
         seen = {}
 
-        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False):
+        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None):
             seen["exit_with_game"] = exit_with_game
             seen["idle_exit"] = idle_exit
             return 0

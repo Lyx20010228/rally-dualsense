@@ -11,6 +11,7 @@
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 # ---- 桩模块：只为让 simulate 能 import ----
 STUB = os.path.join(os.environ.get("TMPDIR", os.environ.get("TEMP", ".")),
@@ -79,21 +80,41 @@ def sweep(fn, seconds=1.0, hz=60.0):
     return [(i / hz, fn(i / hz)) for i in range(n)]
 
 
+class TestTriggerScale(unittest.TestCase):
+    def test_scale_changes_only_the_force_byte(self):
+        # 100% 的期望值来自改动前实际写入的字节（旧 apply_effect 会取 int）。
+        cases = (
+            ("THROTTLE", lambda: sim.effect_for_r2(FakeState(), 250, 0.5, 0), sim.MODE_RIGID, 0, 8, 5),
+            ("SHIFT", lambda: sim.effect_for_r2(FakeState(shift_until=1), 250, 0.99, 0), sim.MODE_VIBRATE, 10, 255, 178),
+            ("REDLINE", lambda: sim.effect_for_r2(FakeState(), 250, 0.99, 0), sim.MODE_VIBRATE, 30, 12, 8),
+            ("SLIP", lambda: sim.effect_for_r2(FakeState(slip=True), 250, 0.5, 0), sim.MODE_RIGID, 0, 6, 4),
+            ("BRAKE", lambda: sim.effect_for_l2(FakeState(), 250, 0), sim.MODE_RIGID, 0, 80, 56),
+            ("ABS", lambda: sim.effect_for_l2(FakeState(lock=True), 250, 0), sim.MODE_RIGID, 0, 80, 56),
+            ("ABS_REL", lambda: sim.effect_for_l2(FakeState(lock=True), 250, 0.05), sim.MODE_RIGID, 0, 9, 6),
+        )
+        for tag, effect, mode, p0, original, scaled in cases:
+            for scale, expected in ((1.0, original), (0.70, scaled), (0.0, 0)):
+                with self.subTest(tag=tag, scale=scale), patch.object(sim, "TRIGGER_FORCE_SCALE", scale):
+                    result = effect()
+                    self.assertEqual(result, (mode, p0, expected, tag))
+                    self.assertIs(type(result[2]), int)
+
+
 class TestThrottleRegression(unittest.TestCase):
-    """没打滑没抱死时，行为必须与改动前完全一致。"""
+    """验证默认缩放下的油门阻力。"""
 
     def test_full_throttle_force(self):
         st = FakeState()
         mode, p0, p1, tag = sim.effect_for_r2(st, 255, 0.5, 1.0)
         self.assertEqual(tag, "THROTTLE")
         self.assertEqual(mode, sim.MODE_RIGID)
-        self.assertAlmostEqual(p1, sim.THROTTLE_MAX_FORCE, places=6)
+        self.assertEqual(p1, 5)
 
     def test_deadzone_force(self):
         st = FakeState()
         _, _, p1, tag = sim.effect_for_r2(st, 0, 0.2, 1.0)
         self.assertEqual(tag, "THROTTLE")
-        self.assertAlmostEqual(p1, sim.THROTTLE_BASELINE, places=6)
+        self.assertEqual(p1, 0)
 
     def test_engine_without_slip_attr(self):
         """Engine 对象没有 slip/lock 属性，不能因此崩掉。"""
@@ -111,10 +132,10 @@ class TestSlipRightTrigger(unittest.TestCase):
         """打滑时阻力必须远低于正常油门阻力，并且有一半时间是 0。"""
         st = FakeState(slip=True)
         forces = [r[2] for _, r in sweep(lambda t: sim.effect_for_r2(st, 255, 0.8, t))]
-        self.assertEqual(min(forces), 0.0, "打滑时没有『完全无阻力』的时刻")
-        self.assertLessEqual(max(forces), sim.SLIP_PULSE_FORCE,
-                             "打滑时的阻力超过了低阻力脉冲上限")
-        self.assertLess(max(forces), sim.THROTTLE_MAX_FORCE,
+        self.assertEqual(min(forces), 0, "打滑时没有『完全无阻力』的时刻")
+        self.assertEqual(max(forces), 4, "打滑脉冲未按默认比例缩放")
+        normal_force = sim.effect_for_r2(FakeState(), 255, 0.8, 0)[2]
+        self.assertLess(max(forces), normal_force,
                         "打滑时阻力不该还比正常油门高")
 
     def test_slip_is_pulsing(self):
@@ -155,8 +176,8 @@ class TestSlipRightTrigger(unittest.TestCase):
             mode, p0, p1, tag = sim.effect_for_r2(st, 255, 0.8, 1.0)
             self.assertEqual(tag, "SLIP")
             self.assertEqual(mode, sim.MODE_VIBRATE)
-            self.assertEqual(p1, sim.SLIP_AMP)
-            self.assertLess(sim.SLIP_AMP, sim.SHIFT_AMP / 4, "震动幅度不该接近换挡的满幅")
+            self.assertEqual(p1, 11)
+            self.assertLess(p1, 178 / 4, "震动幅度不该接近换挡的满幅")
         finally:
             sim.SLIP_STYLE = old
 
@@ -174,12 +195,12 @@ class TestBrakeProgressive(unittest.TestCase):
         st = FakeState()
         _, _, p1, tag = sim.effect_for_l2(st, 0, 1.0)
         self.assertEqual(tag, "BRAKE")
-        self.assertAlmostEqual(p1, sim.BRAKE_BASELINE, places=6)
+        self.assertEqual(p1, 12)
 
     def test_full_pedal_max(self):
         st = FakeState()
         _, _, p1, _ = sim.effect_for_l2(st, 255, 1.0)
-        self.assertAlmostEqual(p1, sim.BRAKE_MAX_FORCE, places=6)
+        self.assertEqual(p1, 56)
 
 
 class TestAbsCatchRelease(unittest.TestCase):
