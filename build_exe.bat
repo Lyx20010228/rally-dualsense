@@ -10,8 +10,8 @@ if errorlevel 1 (
 )
 set "HID_EXTRA="
 if exist "hidapi.dll" set HID_EXTRA=--add-binary "hidapi.dll:."
-python -m PyInstaller --noconfirm --onefile --console --name WRC7-DualSense --collect-binaries pydualsense --collect-binaries hidapi --collect-all soundcard %HID_EXTRA% run.py
+python -m PyInstaller --noconfirm --onefile --console --name Rally-DualSense --collect-binaries pydualsense --collect-binaries hidapi --collect-all soundcard %HID_EXTRA% run.py
 set "RC=%ERRORLEVEL%"
-if "%RC%"=="0" echo 已生成 dist\WRC7-DualSense.exe
+if "%RC%"=="0" echo 已生成 dist\Rally-DualSense.exe
 popd
 exit /b %RC%

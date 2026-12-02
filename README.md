@@ -1,8 +1,8 @@
-# WRC × DualSense 触觉反馈（WRC 7 / WRC 9）
+# Rally × DualSense 触觉反馈（WRC 7 / WRC 9 / DiRT Rally 2.0）
 
-把 DualSense 的自适应扳机与音圈触觉接到 **WRC 7 / WRC 9 的真实车辆状态**上：扳机负责「手上的阻力」，音圈负责「身体的震动」。不是定时震动，全部由遥测驱动。
+把 DualSense 的自适应扳机与音圈触觉接到 **WRC 7 / WRC 9 / DiRT Rally 2.0 的真实车辆状态**上：扳机负责「手上的阻力」，音圈负责「身体的震动」。不是定时震动，全部由遥测驱动。
 
-> 状态：可用。WRC 7 与 WRC 9 两种游戏，均在 DualSense（USB 直连）+ 已安装遥测补丁的环境里实测通过。
+> 状态：可用。支持 WRC 7、WRC 9、DiRT Rally 2.0 三款游戏，均在 DualSense（USB 直连）下实测通过。WRC 7 / WRC 9 需要遥测补丁，DiRT Rally 2.0 走游戏自带的 UDP 遥测、不需要补丁也不用注入。
 
 ## 效果
 
@@ -39,15 +39,16 @@ WRC7.exe
 
 给第一次装的人。
 
-1. **确认前提**：Windows 10/11 x64、Steam 版 WRC 7 或 WRC 9、DualSense 手柄用 USB 线直连（蓝牙不行，音圈会断）。
-2. **装遥测补丁**：自行获取 WRC 遥测补丁（同一份补丁覆盖 WRC 7/8/9，同一安装脚本）并装进游戏目录。装好后游戏目录里应该有 `WrcInjectionPayload.dll` 和 `PhysXCooking64_s_org.dll`（后者是原版备份，卸载时用它换回 `PhysXCooking64_s.dll`）。
-3. **拿到本程序**：下载 Release 里的 `WRC7-DualSense.exe`（单文件，目标机不用装 Python）；或者克隆源码自己跑（见下面「依赖」）。
-4. **放到固定目录**，例如 `E:\Apps\wrc7_dualsense\`，把 `WRC7-DualSense.exe` 和 `launch.bat` 放在同一个文件夹里。
+1. **确认前提**：Windows 10/11 x64、Steam 版 WRC 7 / WRC 9 / DiRT Rally 2.0、DualSense 手柄用 USB 线直连（蓝牙不行，音圈会断）。
+2. **装遥测补丁**（只 WRC 7 / WRC 9 需要，DR2 跳过这步）：自行获取 WRC 遥测补丁（同一份补丁覆盖 WRC 7/8/9，同一安装脚本）并装进游戏目录。装好后游戏目录里应该有 `WrcInjectionPayload.dll` 和 `PhysXCooking64_s_org.dll`（后者是原版备份，卸载时用它换回 `PhysXCooking64_s.dll`）。
+   DR2 不用补丁，但要在 `Documents\My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml` 里把 `udp enabled="true"`、`extradata="3"`、`port="20777"` 打开。
+3. **拿到本程序**：下载 Release 里的 `Rally-DualSense.exe`（单文件，目标机不用装 Python）；或者克隆源码自己跑（见下面「依赖」）。
+4. **放到固定目录**，例如 `E:\Apps\wrc7_dualsense\`，把 `Rally-DualSense.exe` 和 `launch.bat` 放在同一个文件夹里。
 5. **自检两条**：
 
    ```bat
-   WRC7-DualSense.exe --selftest
-   WRC7-DualSense.exe --find-game
+   Rally-DualSense.exe --selftest
+   Rally-DualSense.exe --find-game
    ```
 
    第一条要看到 `手柄库=可用`、`音圈库=可用`，并且 `设备探测：手柄=已连接，音圈端点=已找到`——**库可用只说明依赖打包进来了，不代表手柄插着**；第二条要看到你机器上的游戏目录，且 `遥测补丁：已安装`。
@@ -61,7 +62,7 @@ WRC7.exe
    之后点「开始游戏」，触觉程序隐藏启动、游戏正常启动，退出游戏约 8 秒后程序自己收尾。
 7. **别踩这条**：任何时候都不要把 `扬声器 (DualSense Wireless Controller) 4 ch` 设成系统默认播放设备。
 
-出问题先跑 `WRC7-DualSense.exe --test-crash`：能感到每 2.5 秒一次撞击，说明音圈通、程序在跑，问题在判撞；感不到，问题在音频端点。
+出问题先跑 `Rally-DualSense.exe --test-crash`：能感到每 2.5 秒一次撞击，说明音圈通、程序在跑，问题在判撞；感不到，问题在音频端点。
 
 ## 依赖
 
@@ -135,7 +136,7 @@ python run.py
 build_exe.bat
 ```
 
-产物在 `dist\WRC7-DualSense.exe`，单文件、约 23 MB，目标机无需装 Python。
+产物在 `dist\Rally-DualSense.exe`，单文件、约 23 MB，目标机无需装 Python。
 
 ## 已知限制
 
