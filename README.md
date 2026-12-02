@@ -73,7 +73,9 @@ python -m pip install pydualsense hidapi soundcard numpy
 
 ## 遥测补丁
 
-本仓库**不包含**遥测补丁本体，也不分发它。请自行安装 WRC 系列社区遥测补丁（OverTake / GitHub 上的 Telemetry Patch），装好后游戏目录里会出现：
+本仓库**不包含**遥测补丁本体，也不分发它——那是第三方作者的二进制，许可与责任都不在本项目这边。
+
+用到的补丁（请自行从原始出处获取）：`github.com/PHARTGAMES/SpaceMonkey` 的 `WRCInjection/` 目录，2021-01-20 构建，`WrcInjectionPayload.dll` 大小 64512 字节、SHA-1 `21640284e2b25bdcc576e9dd6eb0480a50358acc`。装好后游戏目录里会出现：
 
 ```
 WrcInjectionPayload.dll
@@ -114,7 +116,7 @@ python run.py
 | `-s, --seconds` | 0 | 只跑 N 秒（自动化用），0 = 无限 |
 | `--gain` | 1.60 | 音圈总线增益。常态约 0.23 峰值，撞击顶到 1.0 |
 | `--test-crash` | 关 | 每 2.5 秒凭空触发一次撞击，用来分辨「判撞没命中」还是「音圈没出声」 |
-| `--exit-with-game` | 关 | 游戏进程消失 20 秒后自动退出 |
+| `--exit-with-game` | 关 | 游戏进程消失 8 秒后自动退出（`GAME_GRACE`） |
 | `--wait` | 0 | 启动时先等 N 秒再取首帧 |
 | `--idle-exit` | 0 | 无遥测 N 秒后退出（只给自动化用） |
 | `--dry-run` | 关 | 用内置假遥测跑，不碰设备 |
