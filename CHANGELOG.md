@@ -1,5 +1,57 @@
 # 更新日志
 
+## v0.2.0 — 2026-12-02
+
+新增 WRC 9 支持。WRC 7 的一切行为保持不变——默认参数下的离线演练输出与 v0.1.1 逐字节一致。
+
+### WRC 9 成为正式支持的游戏
+
+`launcher.py` 里原来写死的三个常量（`GAME_DIR` / `GAME_EXE` / `GAME_APP_ID`）换成游戏表：
+
+| 游戏 | 主程序 | Steam appid | 游戏配置目录 |
+| --- | --- | --- | --- |
+| WRC 7 | `WRC7.exe` | 621830（保留 621020 兜底） | `Documents\My Games\WRC7` |
+| WRC 9 | `WRC9.exe` | 1267540 | `Documents\My Games\WRC9` |
+
+识别仍以 appmanifest 里的 `name` / `installdir` 不区分大小写包含匹配为准，appid 只用于排序——appid 会变（WRC 7 原来写的 621020 就是错的），游戏名不会。
+
+WRC 9 与 WRC 7 共用同一份遥测补丁、同一个共享内存名 `Local\WRC-8wSotWzFKAhBlbW10ZJBKaWMdWszbBXg`、同一个 `version 1` / 96 字节结构体，所以**没有新增任何遥测解析代码**：`wrc_telemetry.py`、`simulate.py`、`haptics_synth.py` 的核心逻辑一行未改。
+
+### 新增 `--game` 参数
+
+```
+python run.py --game wrc7   # 默认，行为与旧版完全一致
+python run.py --game wrc9
+python run.py --game auto   # 任一已知 WRC 游戏在跑就认
+```
+
+只影响游戏进程检测与状态行显示，不碰扳机参数、音圈合成与撞击判据。非法值退出码 2。
+
+### `--find-game` 现在列出全部游戏
+
+原来只报 WRC 7。现在逐个列出每个游戏条目的目录与补丁状态，装了几个游戏就报几行。
+
+### 新增两个 Steam 启动项脚本
+
+- `launch.bat` — WRC 7
+- `launch_wrc9.bat` — WRC 9
+
+用法：Steam 库里对应游戏 → 属性 → 通用 → 启动选项，填 `"<程序目录>\launch_wrc9.bat" %command%`。脚本先隐藏起触觉程序，再用 `%command%` 同步跑游戏本体，游戏退出后自动收尾。
+
+### 顺手修的
+
+`GAME_APP_ID = 621020` 是错的，WRC 7 的真实 appid 是 **621830**（实测 `appmanifest_621830.acf` 的 name 为 "WRC 7"）。之前能正常工作全靠游戏名匹配兜底。
+
+### 测试
+
+116 → **127** 项。新增 11 条覆盖：游戏表结构完整、按游戏键查找、名字包含匹配不串味（"WRC 9 FIA World Rally Championship" 不会被 WRC 7 的匹配串抢走）、`auto` 进程判定、`--game` 参数透传、非法值退出码。
+
+### 已知限制
+
+WRC 9 用的是与 WRC 7 同一套遥测，所以老限制照旧：拿不到踏板开度、加速度字段不可信。WRC 8 / 10 / Generations 未验证。
+
+---
+
 ## v0.1.1 — 2026-12-02
 
 手感修正 + 撞击判据修复。

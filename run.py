@@ -14,6 +14,7 @@ from types import ModuleType
 
 import haptics_audio as ha
 import haptics_synth as hs
+import launcher
 import mock_patch
 import wrc_telemetry as wt
 
@@ -123,7 +124,16 @@ def selftest(*, trigger_scale=None):
     return 0
 
 
-def dry_run(seconds, gain, *, trigger_scale=None):
+def game_label(game):
+    if game == "auto":
+        names = " / ".join(spec["display_name"] for spec in launcher.GAMES.values())
+        return f"自动检测（{names}）"
+    return launcher.GAMES[game]["display_name"]
+
+
+def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7"):
+    if game != "wrc7":
+        print(f"游戏={game_label(game)}", flush=True)
     sim = load_effects(trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
     state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
@@ -291,7 +301,7 @@ def status_worker(pending, stop):
     raw = getattr(buffer, "raw", buffer)
     while not stop.wait(0.05):
         try:
-            hz, frames, sig, r2, l2, sent, playing, first_wait = pending.pop()
+            hz, frames, sig, r2, l2, sent, playing, first_wait, detected_game = pending.pop()
         except IndexError:
             continue
         gear, rpm, ratio = ("—", "—", "—") if sig is None else (
@@ -304,6 +314,8 @@ def status_worker(pending, stop):
             line += f"｜撞击 {stats['crashes']} 次（观测峰值 {stats['peak_g']:.1f} G / 减速 {stats['peak_dv']:.0f} m/s2）"
         if first_wait is not None:
             line += f"｜已等待 {first_wait:.0f} 秒，仍在等首帧"
+        if detected_game is not None:
+            line += f"｜游戏={game_label(detected_game)}"
         try:
             if raw is None:
                 print(line, file=stdout, flush=True)
@@ -319,11 +331,12 @@ def status_worker(pending, stop):
             return
 
 
-def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None):
-    if exit_with_game:
-        import launcher
-
+def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7"):
+    game_exe = launcher.GAMES[game]["exe"] if game != "auto" else None
+    game_target = game_exe or "任何已知 WRC 游戏进程"
     print(f"WRC7-DualSense 构建 {hs.BUILD}（撞击/触觉已启用）", flush=True)
+    if game != "wrc7":
+        print(f"游戏={game_label(game)}", flush=True)
     pad_library, audio_ready = load_outputs()
     sim = load_effects(pad_library, trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
@@ -361,19 +374,26 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
         warned_read = False
         next_game_check = start
         game_absent_since = None
+        detected_game = None
         while True:
             now = time.monotonic()
             # 进程快照比读遥测慢，不能跟着每帧取；游戏重现就重新计时。
-            if exit_with_game and now >= next_game_check:
+            if (exit_with_game or game == "auto") and now >= next_game_check:
                 next_game_check = now + 2.0
-                if launcher.game_running():
-                    game_absent_since = None
-                elif game_absent_since is None:
-                    game_absent_since = now
-                elif now - game_absent_since >= launcher.GAME_GRACE:
-                    print(f"连续 {launcher.GAME_GRACE:g} 秒未检测到 WRC7.exe，自动退出。",
-                          flush=True)
-                    break
+                if game == "auto":
+                    detected_game = launcher.running_game()
+                    running = detected_game is not None
+                else:
+                    running = launcher.game_running(game_exe)
+                if exit_with_game:
+                    if running:
+                        game_absent_since = None
+                    elif game_absent_since is None:
+                        game_absent_since = now
+                    elif now - game_absent_since >= launcher.GAME_GRACE:
+                        print(f"连续 {launcher.GAME_GRACE:g} 秒未检测到 {game_target}，自动退出。",
+                              flush=True)
+                        break
             try:
                 frame = reader.read()
             except Exception as exc:   # 游戏退出会回收共享内存，常驻进程不能跟着死
@@ -414,7 +434,7 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
             if elapsed >= 2.0:
                 pending.append(((frames - status_frames) / elapsed, frames, last_sig,
                                 r2, l2, pad is not None, audio_playing.is_set(),
-                                now - start if last_new is None else None))
+                                now - start if last_new is None else None, detected_game))
                 status_at, status_frames = now, frames
             next_tick += 1.0 / HZ
             delay = next_tick - time.monotonic()
@@ -455,26 +475,31 @@ def main():
     parser.add_argument("--idle-exit", type=float, default=0.0)
     parser.add_argument("--test-crash", action="store_true")
     parser.add_argument("--exit-with-game", action="store_true")
+    parser.add_argument("--game", default="wrc7")
     args = parser.parse_args()
+    if args.game != "auto" and args.game not in launcher.GAMES:
+        parser.exit(2, "--game 参数无效，可选值：wrc7、wrc9、auto。\n")
     if not 0.0 <= args.trigger_scale <= 1.0:
         parser.error("扳机力度缩放无效")
     if args.help:
         print("用法：run.py [--dry-run | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
-              " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]\n"
+              " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
+              " [--game {wrc7,wrc9,auto}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
               "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，默认 0.70）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
               "--find-game 只查找游戏目录与遥测补丁，不启动设备。\n"
-              "--exit-with-game 连续 20 秒未检测到游戏进程时退出。")
+              "--game 选择游戏进程（默认 wrc7；auto 匹配任一已知 WRC 游戏）。\n"
+              f"--exit-with-game 连续 {launcher.GAME_GRACE:g} 秒未检测到游戏进程时退出。")
         return 0
     if args.find_game:
-        import launcher
-
-        game_dir = launcher.find_game_dir()
-        print(f"游戏目录：{game_dir or '未找到'}")
-        print(f"遥测补丁：{'已安装' if launcher.patch_installed(game_dir) else '未检测到'}")
+        for key, spec in launcher.GAMES.items():
+            game_dir = launcher.find_game_dir(key)
+            print(f"游戏={spec['display_name']}")
+            print(f"游戏目录：{game_dir or '未找到'}")
+            print(f"遥测补丁：{'已安装' if launcher.patch_installed(game_dir) else '未检测到'}")
         return 0
     seconds = args.seconds if args.seconds is not None else (8.0 if args.dry_run else 0.0)
     if not math.isfinite(seconds) or seconds < 0 or (args.dry_run and seconds == 0):
@@ -491,9 +516,9 @@ def main():
     if args.selftest:
         return selftest(trigger_scale=args.trigger_scale)
     if args.dry_run:
-        return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale)
+        return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale, game=args.game)
     return live(seconds, args.gain, args.wait, args.idle_exit,
-                exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale)
+                exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game)
 
 
 if __name__ == "__main__":

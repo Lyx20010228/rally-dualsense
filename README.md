@@ -1,8 +1,8 @@
-# WRC 7 × DualSense 触觉反馈
+# WRC × DualSense 触觉反馈（WRC 7 / WRC 9）
 
-把 DualSense 的自适应扳机与音圈触觉接到 **WRC 7 的真实车辆状态**上：扳机负责「手上的阻力」，音圈负责「身体的震动」。不是定时震动，全部由遥测驱动。
+把 DualSense 的自适应扳机与音圈触觉接到 **WRC 7 / WRC 9 的真实车辆状态**上：扳机负责「手上的阻力」，音圈负责「身体的震动」。不是定时震动，全部由遥测驱动。
 
-> 状态：可用。在 WRC 7 + DualSense（USB 直连）+ 已安装遥测补丁的环境里实测通过。
+> 状态：可用。WRC 7 与 WRC 9 两种游戏，均在 DualSense（USB 直连）+ 已安装遥测补丁的环境里实测通过。
 
 ## 效果
 
@@ -39,8 +39,8 @@ WRC7.exe
 
 给第一次装的人。
 
-1. **确认前提**：Windows 10/11 x64、Steam 版 WRC 7、DualSense 手柄用 USB 线直连（蓝牙不行，音圈会断）。
-2. **装遥测补丁**：自行获取 WRC 7 遥测补丁并装进游戏目录。装好后游戏目录里应该有 `WrcInjectionPayload.dll` 和 `PhysXCooking64_s_org.dll`（后者是原版备份，卸载时用它换回 `PhysXCooking64_s.dll`）。
+1. **确认前提**：Windows 10/11 x64、Steam 版 WRC 7 或 WRC 9、DualSense 手柄用 USB 线直连（蓝牙不行，音圈会断）。
+2. **装遥测补丁**：自行获取 WRC 遥测补丁（同一份补丁覆盖 WRC 7/8/9，同一安装脚本）并装进游戏目录。装好后游戏目录里应该有 `WrcInjectionPayload.dll` 和 `PhysXCooking64_s_org.dll`（后者是原版备份，卸载时用它换回 `PhysXCooking64_s.dll`）。
 3. **拿到本程序**：下载 Release 里的 `WRC7-DualSense.exe`（单文件，目标机不用装 Python）；或者克隆源码自己跑（见下面「依赖」）。
 4. **放到固定目录**，例如 `E:\Apps\wrc7_dualsense\`，把 `WRC7-DualSense.exe` 和 `launch.bat` 放在同一个文件夹里。
 5. **自检两条**：
@@ -51,10 +51,11 @@ WRC7.exe
    ```
 
    第一条要看到 `手柄库=可用`、`音圈库=可用`，并且 `设备探测：手柄=已连接，音圈端点=已找到`——**库可用只说明依赖打包进来了，不代表手柄插着**；第二条要看到你机器上的游戏目录，且 `遥测补丁：已安装`。
-6. **接进 Steam**：库 → WRC 7 → 右键属性 → 常规 → 启动选项，填本机实际路径：
+6. **接进 Steam**：库 → 对应游戏 → 右键属性 → 常规 → 启动选项，填本机实际路径。WRC 7 用 `launch.bat`，WRC 9 用 `launch_wrc9.bat`：
 
    ```
    "<程序目录>\launch.bat" %command%
+   "<程序目录>\launch_wrc9.bat" %command%
    ```
 
    之后点「开始游戏」，触觉程序隐藏启动、游戏正常启动，退出游戏约 8 秒后程序自己收尾。
@@ -66,7 +67,7 @@ WRC7.exe
 
 - Windows 10/11、Python 3.8+
 - 手柄：DualSense，**USB 直连**（蓝牙带宽不够，音圈会断）
-- 游戏：WRC 7（Steam），需要安装社区遥测补丁（见下）
+- 游戏：WRC 7 或 WRC 9（Steam），需要安装社区遥测补丁（见下）
 - Python 包：`pydualsense`、`hidapi`、`soundcard`，以及 `numpy`
 
 装包：
@@ -105,7 +106,7 @@ python run.py
 
 ### 做成一体的启动（Steam）
 
-已经不想要手动双击的，把 Steam 库里的 WRC 7 → 属性 → 启动选项设成：
+已经不想要手动双击的，把 Steam 库里对应游戏 → 属性 → 启动选项设成（WRC 7 用 `launch.bat`，WRC 9 用 `launch_wrc9.bat`）：
 
 ```
 "<本程序目录>\launch.bat" %command%
@@ -120,6 +121,7 @@ python run.py
 | `-s, --seconds` | 0 | 只跑 N 秒（自动化用），0 = 无限 |
 | `--gain` | 1.60 | 音圈总线增益。常态约 0.23 峰值，撞击顶到 1.0 |
 | `--trigger-scale` | 0.70 | 两个扳机的力度整体缩放（0~1）。嫌强嫌弱现场传个数就行，不必重新打包 |
+| `--game` | wrc7 | 选游戏：`wrc7` / `wrc9` / `auto`（任一已知 WRC 游戏在跑即认）。只影响进程检测与状态行显示，不改变任何手感参数 |
 | `--test-crash` | 关 | 每 2.5 秒凭空触发一次撞击，用来分辨「判撞没命中」还是「音圈没出声」 |
 | `--exit-with-game` | 关 | 游戏进程消失 8 秒后自动退出（`GAME_GRACE`） |
 | `--wait` | 0 | 启动时先等 N 秒再取首帧 |
@@ -141,7 +143,7 @@ build_exe.bat
 - 加速度字段不可信：撞墙判据走速度通道，不要改回绝对 G 阈值
 - 音圈听感上限在 60 Hz 以上：DualSense 音圈跟不动极低频，怠速基频做了上抬处理
 - 只支持 USB 直连；蓝牙下音圈会断
-- 只测过 WRC 7。WRC 8/9/10 的共享内存协议不同，未验证
+- WRC 9 与 WRC 7 共用同一份补丁、同一个共享内存名、同一个 96 字节结构，已实测通过；WRC 8 / 10 / Generations 未验证
 
 ## 安全边界（重要）
 
@@ -155,7 +157,7 @@ build_exe.bat
 python -m unittest test_haptics_synth test_simulate_effects test_wrc_telemetry test_haptics_dsp
 ```
 
-当前 116 项全过，其中包含「常态行驶不许占满动态余量」「持续重刹车不许误判成撞墙」「命令行开关必须真的接到主循环上」这类回归断言。
+当前 127 项全过，其中包含「常态行驶不许占满动态余量」「持续重刹车不许误判成撞墙」「命令行开关必须真的接到主循环上」这类回归断言。
 
 ## 目录
 
@@ -167,7 +169,9 @@ haptics_synth.py       音圈合成器（引擎 / 路面 / 打滑 / 冲击 / 撞
 haptics_audio.py       音频输出（4 声道端点、缓冲、限幅）
 mock_patch.py          假遥测源，用来无游戏调试
 integrate_check.py     无手柄环境下的集成检查
-launcher.py            Steam 安装目录探测、游戏进程检测
+launcher.py            Steam 库探测、游戏表（WRC 7 / WRC 9）、进程检测
+launch.bat             Steam 启动项入口（WRC 7）
+launch_wrc9.bat        Steam 启动项入口（WRC 9）
 docs/技术记录.md        协议细节、参数域、踩坑
 ```
 

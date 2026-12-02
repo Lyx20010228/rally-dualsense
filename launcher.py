@@ -9,9 +9,13 @@ import time
 from typing import Optional
 
 
-GAME_DIR = "WRC 7"
-GAME_EXE = "WRC7.exe"
-GAME_APP_ID = 621020
+# 顺序也是自动查找安装目录时的优先级。
+GAMES = {
+    "wrc7": {"display_name": "WRC 7", "exe": "WRC7.exe", "app_ids": (621830, 621020),
+             "match_name": "WRC 7", "config_dir": "WRC7"},
+    "wrc9": {"display_name": "WRC 9", "exe": "WRC9.exe", "app_ids": (1267540,),
+             "match_name": "WRC 9", "config_dir": "WRC9"},
+}
 PATCH_FILES = ("WrcInjectionPayload.dll", "PhysXCooking64_s_org.dll")
 # 游戏退出后多久收尾：走 Steam 启动项时程序与游戏同生命周期，
 # 宽限太长会白白多占手柄和音圈，8 秒足够覆盖切场景/重启赛道。
@@ -85,8 +89,10 @@ def _steam_libraries(steam_path_reader):
         return ()
 
 
-def _game_in_libraries(libraries):
-    preferred = f"appmanifest_{GAME_APP_ID}.acf"
+def _game_in_libraries(libraries, game):
+    spec = GAMES[game]
+    match_name = spec["match_name"].casefold()
+    preferred = {f"appmanifest_{appid}.acf": rank for rank, appid in enumerate(spec["app_ids"])}
     for library in libraries:
         steamapps = library / "steamapps"
         # 标准清单位于 steamapps，也兼容单独放在 apps 的布局。
@@ -96,7 +102,7 @@ def _game_in_libraries(libraries):
                 manifests.extend(folder.glob("appmanifest_*.acf"))
             except (OSError, ValueError):
                 continue
-        for manifest in sorted(manifests, key=lambda item: item.name.casefold() != preferred):
+        for manifest in sorted(manifests, key=lambda item: preferred.get(item.name.casefold(), len(preferred))):
             try:
                 app = _read_vdf(manifest).get("appstate")
             except (OSError, ValueError):
@@ -105,17 +111,31 @@ def _game_in_libraries(libraries):
                 continue
             install_dir = app.get("installdir")
             name = app.get("name")
-            if ((isinstance(install_dir, str) and install_dir.casefold() == GAME_DIR.casefold())
-                    or (isinstance(name, str) and GAME_DIR.casefold() in name.casefold())):
-                return str(steamapps / "common" / GAME_DIR)
+            if not any(isinstance(value, str) and match_name in value.casefold()
+                       for value in (name, install_dir)):
+                continue
+            # WRC 7 保留旧版固定路径；WRC 9 使用 Steam 记录的实际目录名。
+            if game == "wrc7":
+                install_dir = spec["display_name"]
+            if isinstance(install_dir, str) and install_dir:
+                return str(steamapps / "common" / install_dir)
     return None
 
 
-def find_game_dir(steam_path_reader=None) -> Optional[str]:
-    """没找到或无法读取时返回空值；可注入 Steam 路径读取函数。"""
+def find_game_dir(game=None, *, steam_path_reader=None) -> Optional[str]:
+    """按游戏键查找；不指定时按游戏表顺序查找，兼容位置参数传入读取函数。"""
+    if callable(game) and steam_path_reader is None:
+        steam_path_reader, game = game, None
     if steam_path_reader is None:
         steam_path_reader = _read_steam_path
-    return _game_in_libraries(_steam_libraries(steam_path_reader))
+    if game is not None and game not in GAMES:
+        return None
+    libraries = _steam_libraries(steam_path_reader)
+    for key in GAMES if game is None else (game,):
+        game_dir = _game_in_libraries(libraries, key)
+        if game_dir is not None:
+            return game_dir
+    return None
 
 
 class _ProcessEntry(ctypes.Structure):
@@ -137,8 +157,8 @@ def _load_kernel32():
     return ctypes.WinDLL("kernel32")
 
 
-def game_running(name=GAME_EXE) -> bool:
-    """按文件名查找进程；查询失败按未运行处理。"""
+def _running_exe(wanted):
+    """返回首个匹配的进程名（已折叠大小写）；查询失败按未运行处理。"""
     try:
         kernel = _load_kernel32()
         snapshot = kernel.CreateToolhelp32Snapshot
@@ -155,22 +175,35 @@ def game_running(name=GAME_EXE) -> bool:
         close.restype = wintypes.BOOL
         handle = snapshot(0x00000002, 0)
         if handle in (None, 0, ctypes.c_void_p(-1).value):
-            return False
+            return None
         try:
             entry = _ProcessEntry()
             entry.dwSize = ctypes.sizeof(entry)
-            wanted = name.casefold()
             if first(handle, ctypes.byref(entry)):
                 while True:
-                    if entry.szExeFile.casefold() == wanted:
-                        return True
+                    exe = entry.szExeFile.casefold()
+                    if exe in wanted:
+                        return exe
                     if not next_process(handle, ctypes.byref(entry)):
                         break
         finally:
             close(handle)
     except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
         pass
-    return False
+    return None
+
+
+def running_game() -> Optional[str]:
+    """返回任一正在运行的已知游戏键；都未检测到时返回空值。"""
+    keys_by_exe = {spec["exe"].casefold(): key for key, spec in GAMES.items()}
+    return keys_by_exe.get(_running_exe(keys_by_exe))
+
+
+def game_running(name=None) -> bool:
+    """指定文件名时只查该进程；不指定时查任一已知游戏。"""
+    if name is None:
+        return running_game() is not None
+    return isinstance(name, str) and _running_exe({name.casefold()}) is not None
 
 
 def wait_game_exit(poll=2.0, grace=None) -> bool:
@@ -179,7 +212,7 @@ def wait_game_exit(poll=2.0, grace=None) -> bool:
         grace = GAME_GRACE
     absent_since = None
     while True:
-        running = game_running()
+        running = game_running(GAMES["wrc7"]["exe"])
         now = time.monotonic()
         if running:
             absent_since = None
@@ -207,9 +240,15 @@ def main(argv=None):
         parser.print_usage()
         return 0
     libraries = _steam_libraries(_read_steam_path)
-    game_dir = _game_in_libraries(libraries)
-    print(f"游戏目录：{game_dir or '未找到'}")
-    print(f"遥测补丁：{'已安装' if patch_installed(game_dir) else '未检测到'}")
+    found = [(key, path) for key in GAMES if (path := _game_in_libraries(libraries, key)) is not None]
+    if not found:
+        print("游戏目录：未找到")
+        print("遥测补丁：未检测到")
+    for key, path in found:
+        if len(found) > 1 or key != "wrc7":
+            print(f"游戏={GAMES[key]['display_name']}")
+        print(f"游戏目录：{path}")
+        print(f"遥测补丁：{'已安装' if patch_installed(path) else '未检测到'}")
     print(f"Steam 库数量：{len(libraries)}")
     return 0
 
