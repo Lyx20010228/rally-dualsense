@@ -77,12 +77,26 @@ CRASH_DV_RATIO = 2.0     # 普通速度骤降必须明显高于近期平均减�
 CRASH_DV_HARD = 120.0    # 猛烈骤降直接判撞，不走比值门槛
 CRASH_REFRACTORY = 0.45  # 撞击不应期（秒）
 CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
-W_CRASH = 2.00           # 撞击层权重：短震也要明显压过常态
-CRASH_DUCK = 0.85        # 撞击瞬间把其他层压掉的比例（让撞击在音色上也突出，不只是更响）
+W_CRASH = 2.20           # 撞击层权重：短震也要明显压过常态
+# 撞击音色：低频体给「重」、高频瞬态给「硬」。系数集中在这里，
+# 实现与测试共用同一组定义——否则每调一次音色就得同步改一遍断言。
+CRASH_LOW_HZ = 75.0      # 低频体频率
+CRASH_LOW_AMP = 1.00     # 低频体幅度
+CRASH_LOW_TAU = 0.105    # 低频体衰减时间常数（秒），越长尾巴越"重"
+CRASH_HI_HZ = 110.0      # 高频瞬态频率
+CRASH_HI_AMP = 0.32      # 高频正弦幅度，越小越"闷"
+CRASH_HI_NOISE = 0.40    # 高频白噪幅度，越小越"闷"
+CRASH_HI_TAU = 0.020     # 高频衰减时间常数（秒）
+CRASH_HI_BOOST = 1.5     # 起音瞬间的增强倍数
+CRASH_HI_BOOST_T = 0.016 # 起音增强时长（秒）
+CRASH_TAIL_FLOOR = 0.025 # 低频体收尾门槛（-32 dB）：低于此值直接归零，
+                         # 否则 105 ms 的时间常数会把尾巴拖到 700 ms，切在 400 ms 以内
+GAP_RESET_S = 0.5        # 断流超过此时长就作废速度基线：短丢包不清（可能夹着真撞击），长断流必须清
+CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越狠，撞击越突出（不只是更响）
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "2026-12-03a"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "2026-12-03b"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 # 低转速补频：怠速 4 缸基频约 27 Hz，音圈跟不动只会「噗噗」响（停车时的滋啦）。
@@ -221,6 +235,8 @@ class HapticSynth(object):
         self._dv_log_window = {}  # 各模式独立保存 (秒, 已写行数)
         self.speed_prev = None
         self.dv_hist = []        # 最近几帧的减速率，用于算"近期平均"，是判撞的基线
+        self._last_valid_t = None  # 最后一帧有效遥测的时间，用来量断流长度
+        self._skip_crash = False   # 断流恢复后的第一帧只建基线，不判撞
         self.last_crash_t = -1e9
         self.t_crash = 0.0
         self.n_clipped = 0
@@ -272,7 +288,18 @@ class HapticSynth(object):
             self.t_road = [0.0, 0.0]
             self.t_slip = 0.0
             self.susp_prev = None
+            # 断流久了必须作废速度基线。否则恢复后的第一帧拿断流前的车速跟新车速做差，
+            # 而 dt 只有一帧（上面 last_t 刚更新过），40 m/s 的落差会算成两千多 m/s²，
+            # 越过 CRASH_DV_HARD 直接凭空震一下。
+            # 短于 GAP_RESET_S 的丢包不清：那里面可能夹着真撞击，清了就漏。
+            gap = (now - self._last_valid_t) if self._last_valid_t is not None else 0.0
+            if gap >= GAP_RESET_S:
+                self.speed_prev = None
+                self.dv_hist.clear()
+                self._skip_crash = True
             return
+
+        self._last_valid_t = now
 
         rpm = float(sig.get("rpm") or 0.0)
         ratio = float(sig.get("rpm_ratio") or 0.0)
@@ -328,7 +355,9 @@ class HapticSynth(object):
         # 绝对 G 阈值不可靠——遥测的加速度字段量纲/是否有值都待确认，
         # 而速度是实打实的。重刹车是持续减速（单帧 ≈ 平均），撞墙是一帧之内速度被打掉
         # （单帧 >> 平均），比值能把两者分开，且完全不依赖加速度的量纲。
-        if self.speed_prev is not None and dt > 1e-4:
+        skip_crash = self._skip_crash
+        self._skip_crash = False
+        if self.speed_prev is not None and dt > 1e-4 and not skip_crash:
             dv = (self.speed_prev - speed) / dt      # 减速为正
             if dv > self.peak_dv:
                 self.peak_dv = dv
@@ -375,8 +404,8 @@ class HapticSynth(object):
         c = self.coeff
         decay_impact = math.exp(-1.0 / (0.075 * fs))    # 75 ms
         decay_shift = math.exp(-1.0 / (0.025 * fs))     # 25 ms：给 120 Hz 留够周期，频谱更集中
-        decay_crash = math.exp(-1.0 / (0.075 * fs))    # 75 ms 低频体
-        decay_crash_hi = math.exp(-1.0 / (0.020 * fs)) # 20 ms 高频瞬态
+        decay_crash = math.exp(-1.0 / (CRASH_LOW_TAU * fs))   # 低频体：时间常数见 CRASH_LOW_TAU
+        decay_crash_hi = math.exp(-1.0 / (CRASH_HI_TAU * fs))  # 高频瞬态
         soft_knee = self.limit * 0.85                   # 软膝起点
         dt = 1.0 / fs
 
@@ -390,7 +419,7 @@ class HapticSynth(object):
                 self.t_impact = 0.0
             if self.t_crash > 0.0:           # 低频体与高频瞬态同时点火
                 self.e_crash = self.e_crash_hi = self.t_crash
-                self.crash_hi_t = 0.030
+                self.crash_hi_t = CRASH_HI_BOOST_T
                 self.t_crash = 0.0
             self.e_engine = smooth(self.e_engine, self.t_engine, c)
             self.e_road[0] = smooth(self.e_road[0], self.t_road[0], c)
@@ -440,16 +469,16 @@ class HapticSynth(object):
             # --- 撞击：低频体提供重击，高频瞬态提供短促起音。
             crs = 0.0
             if self.e_crash > 0.0:
-                self._crs_phase = (self._crs_phase + 75.0 * dt) % 1.0
-                crs = math.sin(2.0 * math.pi * self._crs_phase) * 0.85 * self.e_crash
+                self._crs_phase = (self._crs_phase + CRASH_LOW_HZ * dt) % 1.0
+                crs = math.sin(2.0 * math.pi * self._crs_phase) * CRASH_LOW_AMP * self.e_crash
                 self.e_crash *= decay_crash
-                if self.e_crash < 8e-3:
+                if self.e_crash < CRASH_TAIL_FLOOR:
                     self.e_crash = 0.0
             if self.e_crash_hi > 0.0:
-                self._crs_hi_phase = (self._crs_hi_phase + 110.0 * dt) % 1.0
-                hi = (math.sin(2.0 * math.pi * self._crs_hi_phase) * 0.60
-                      + self.noise.next() * 0.70) * self.e_crash_hi
-                crs += hi * (1.5 if self.crash_hi_t > 0.0 else 1.0)
+                self._crs_hi_phase = (self._crs_hi_phase + CRASH_HI_HZ * dt) % 1.0
+                hi = (math.sin(2.0 * math.pi * self._crs_hi_phase) * CRASH_HI_AMP
+                      + self.noise.next() * CRASH_HI_NOISE) * self.e_crash_hi
+                crs += hi * (CRASH_HI_BOOST if self.crash_hi_t > 0.0 else 1.0)
                 self.e_crash_hi *= decay_crash_hi
                 if self.e_crash_hi < 1e-2:
                     self.e_crash_hi = 0.0

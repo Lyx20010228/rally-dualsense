@@ -1,7 +1,9 @@
 """用两驱和四驱实测 CSV 验证 DR2 遥测，不需要启动游戏或连接手柄。"""
 
 import csv
+import gzip
 import math
+import os
 import select
 import socket
 import struct
@@ -12,11 +14,29 @@ import dr2_telemetry as dr2
 import wrc_telemetry as wrc
 
 def load_capture(filename):
-    with open(f"E:/hermes/cache/scratch/{filename}", newline="", encoding="utf-8-sig") as sample:
-        rows = csv.reader(sample)
-        if next(rows) != ["t"] + [f"f{i}" for i in range(66)]:
-            raise ValueError("DR2 实测 CSV 的字段布局不符")
-        return [(float(row[0]), tuple(map(float, row[1:]))) for row in rows]
+    """读实测回放数据。
+
+    仓库里存的是 gzip 压缩的 fixtures/，外面克隆下来直接能跑；
+    本机老路径留作兜底，方便没压缩的原始抓包直接替换。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "fixtures", filename + ".gz"),
+        os.path.join(here, "fixtures", filename),
+        "E:/hermes/cache/scratch/" + filename,
+    ]
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", newline="", encoding="utf-8-sig") as sample:
+            rows = csv.reader(sample)
+            if next(rows) != ["t"] + [f"f{i}" for i in range(66)]:
+                raise ValueError("DR2 实测 CSV 的字段布局不符")
+            return [(float(row[0]), tuple(map(float, row[1:]))) for row in rows]
+    raise FileNotFoundError(
+        "找不到实测回放数据，应位于 fixtures/ 下：" + "、".join(os.path.basename(c) for c in candidates[:2])
+    )
 
 
 class TestDR2Telemetry(unittest.TestCase):

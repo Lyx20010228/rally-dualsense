@@ -112,7 +112,7 @@ class TestThrottleRegression(unittest.TestCase):
         mode, p0, p1, tag = sim.effect_for_r2(st, 255, 0.5, 1.0)
         self.assertEqual(tag, "THROTTLE")
         self.assertEqual(mode, sim.MODE_RIGID)
-        self.assertEqual(p1, 5)
+        self.assertEqual(p1, 4)   # 50% 默认力度下的满油门阻力
 
     def test_deadzone_force(self):
         st = FakeState()
@@ -137,7 +137,7 @@ class TestSlipRightTrigger(unittest.TestCase):
         st = FakeState(slip=True)
         forces = [r[2] for _, r in sweep(lambda t: sim.effect_for_r2(st, 255, 0.8, t))]
         self.assertEqual(min(forces), 0, "打滑时没有『完全无阻力』的时刻")
-        self.assertEqual(max(forces), 4, "打滑脉冲未按默认比例缩放")
+        self.assertEqual(max(forces), 3, "打滑脉冲未按默认比例缩放")
         normal_force = sim.effect_for_r2(FakeState(), 255, 0.8, 0)[2]
         self.assertLess(max(forces), normal_force,
                         "打滑时阻力不该还比正常油门高")
@@ -180,7 +180,7 @@ class TestSlipRightTrigger(unittest.TestCase):
             mode, p0, p1, tag = sim.effect_for_r2(st, 255, 0.8, 1.0)
             self.assertEqual(tag, "SLIP")
             self.assertEqual(mode, sim.MODE_VIBRATE)
-            self.assertEqual(p1, 11)
+            self.assertEqual(p1, 8)
             self.assertLess(p1, 178 / 4, "震动幅度不该接近换挡的满幅")
         finally:
             sim.SLIP_STYLE = old
@@ -199,12 +199,12 @@ class TestBrakeProgressive(unittest.TestCase):
         st = FakeState()
         _, _, p1, tag = sim.effect_for_l2(st, 0, 1.0)
         self.assertEqual(tag, "BRAKE")
-        self.assertEqual(p1, 12)
+        self.assertEqual(p1, 9)   # 50% 默认力度下的刹车起效阻力
 
     def test_full_pedal_max(self):
         st = FakeState()
         _, _, p1, _ = sim.effect_for_l2(st, 255, 1.0)
-        self.assertEqual(p1, 56)
+        self.assertEqual(p1, 40)  # 50% 默认力度下的满刹阻力
 
 
 class TestAbsCatchRelease(unittest.TestCase):
@@ -289,3 +289,23 @@ class TestPulseGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestDefaultTriggerScale(unittest.TestCase):
+    """默认扳机力度是整个文件的隐含基准。
+
+    本文件里所有绝对力度断言（4 / 3 / 8 / 9 / 40）都按 50% 写死，
+    改 TRIGGER_FORCE_SCALE 会让它们一起失效——这条先跳出来点名，省得逐个猜。
+    """
+
+    def test_default_scale_is_half(self):
+        self.assertAlmostEqual(sim.TRIGGER_FORCE_SCALE, 0.50,
+                               msg="默认力度改了，请同步本文件里的绝对力度断言")
+
+    def test_cli_override_still_works(self):
+        """--trigger-scale 必须能盖过默认值，否则现场调不了力度。"""
+        with patch.object(sim, "TRIGGER_FORCE_SCALE", 0.50):
+            base = sim.effect_for_l2(FakeState(), 255, 1.0)[2]
+        with patch.object(sim, "TRIGGER_FORCE_SCALE", 0.80):
+            higher = sim.effect_for_l2(FakeState(), 255, 1.0)[2]
+        self.assertGreater(higher, base)

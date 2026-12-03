@@ -166,6 +166,10 @@ class TelemetryState:
         self._gear_out = gear
         frame.gear = gear
         frame.crash = False
+        # 注意：这里判出的撞击事件目前只有测试在读，音圈在 haptics_synth 里按自己的
+        # dv / G / 悬挂三通道又判一次（WRC 7/9 那边没有 Frame，只能这么办）。
+        # 两套规则在四驱、两驱实测回放上结果一致（撞墙 2 次 / 1 次），所以保留双份
+        # 而不是硬拆成单一源；但改任一侧的阈值，两边都得重新回放验证。
         if self._previous is not None:
             prev_ts, prev_speed = self._previous
             dt = now - prev_ts

@@ -23,7 +23,7 @@ logic above does not change.
 import os, sys, time
 from pydualsense import pydualsense, TriggerModes
 
-TRIGGER_FORCE_SCALE = 0.70
+TRIGGER_FORCE_SCALE = 0.50
 
 # ---- R2 throttle resistance (raw 0..255 domain) ----
 ACCEL_DEADZONE     = 50      # ignore pedal byte below this

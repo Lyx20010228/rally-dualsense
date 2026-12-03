@@ -407,9 +407,9 @@ class TestCrashTransient(unittest.TestCase):
         s.fire_crash()
         s.render(1)
         self.assertGreater(s.e_crash, 0.99)
-        s.render(round(s.fs * 0.075) - 1)
+        s.render(round(s.fs * hs.CRASH_LOW_TAU) - 1)
         self.assertAlmostEqual(s.e_crash, math.exp(-1.0), places=8)
-        s.render(round(s.fs * (0.400 - 0.075)))
+        s.render(round(s.fs * (0.400 - hs.CRASH_LOW_TAU)))
         self.assertEqual(s.e_crash, 0.0)
         self.assertEqual(s.e_crash_hi, 0.0)
 
@@ -419,7 +419,9 @@ class TestCrashTransient(unittest.TestCase):
         out = s.render(1)
         self.assertGreater(s.e_crash_hi, 0.0)
         self.assertAlmostEqual(s.e_crash_hi, math.exp(-1.0 / (0.020 * s.fs)))
-        out += s.render(90)  # 90 boosted samples at 3 kHz, then the first unboosted sample
+        # 起音增强样本数由 CRASH_HI_BOOST_T 决定，多渲染一段覆盖"增强已结束"的样本
+        boost_n = int(round(hs.CRASH_HI_BOOST_T * s.fs))
+        out += s.render(boost_n + 60)
 
         noise = hs.Noise(777)
         dc = hs.DcBlock(s.fs)
@@ -428,9 +430,11 @@ class TestCrashTransient(unittest.TestCase):
                 noise.next()  # shared generator's road/slip draw
                 t = i / s.fs
                 phase_t = (i + 1) / s.fs
-                low = 0.85 * math.sin(math.tau * 75 * phase_t) * math.exp(-t / 0.075)
-                high = (0.60 * math.sin(math.tau * 110 * phase_t) + 0.70 * noise.next())
-                high *= math.exp(-t / 0.020) * (1.5 if i < 90 else 1.0)
+                low = (hs.CRASH_LOW_AMP * math.sin(math.tau * hs.CRASH_LOW_HZ * phase_t)
+                       * math.exp(-t / hs.CRASH_LOW_TAU))
+                high = (hs.CRASH_HI_AMP * math.sin(math.tau * hs.CRASH_HI_HZ * phase_t)
+                        + hs.CRASH_HI_NOISE * noise.next())
+                high *= math.exp(-t / hs.CRASH_HI_TAU) * (hs.CRASH_HI_BOOST if i < boost_n else 1.0)
                 self.assertAlmostEqual(actual, dc.process(hs.MIX_GAIN * 0.1 * hs.W_CRASH * (low + high)))
 
     def test_hard_dv_bypasses_high_base(self):

@@ -3,3 +3,6 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.py text eol=lf
+
+# 实测回放数据：gzip 二进制，禁止换行转换
+fixtures/*.gz binary
