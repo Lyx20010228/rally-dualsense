@@ -82,4 +82,6 @@ class Dr2IntegrationTests(unittest.TestCase):
         argv = ["run.py", "--game", "dr2", "--dry-run", "3"]
         with patch("sys.argv", argv), patch.object(run, "dry_run", return_value=0) as dry_run:
             self.assertEqual(run.main(), 0)
-        dry_run.assert_called_once_with(3.0, 1.6, trigger_scale=0.70, game="dr2")
+        # 不带 --trigger-scale 时传 None，由 simulate 自己的默认值生效，
+        # 免得这里写死一个数字把模块默认力度盖掉
+        dry_run.assert_called_once_with(3.0, 1.6, trigger_scale=None, game="dr2")

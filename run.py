@@ -572,7 +572,9 @@ def main():
     parser.add_argument("-s", "--seconds", type=float)
     parser.add_argument("--wait", type=float, default=0.0)
     parser.add_argument("--gain", type=float, default=1.60)
-    parser.add_argument("--trigger-scale", type=float, default=0.70)
+    # 默认 None：不传就沿用 simulate.TRIGGER_FORCE_SCALE。
+    # 这里写死数字会把模块默认值盖掉——改 simulate.py 等于白改（v0.2.3 踩过）。
+    parser.add_argument("--trigger-scale", type=float, default=None, metavar="0~1")
     parser.add_argument("--idle-exit", type=float, default=0.0)
     parser.add_argument("--test-crash", action="store_true")
     parser.add_argument("--exit-with-game", action="store_true")
@@ -581,14 +583,14 @@ def main():
     args = parser.parse_args()
     if args.game not in game_choices:
         parser.exit(2, f"--game 参数无效，可选值：{'、'.join(game_choices)}。\n")
-    if not 0.0 <= args.trigger_scale <= 1.0:
+    if args.trigger_scale is not None and not 0.0 <= args.trigger_scale <= 1.0:
         parser.error("扳机力度缩放无效")
     if args.help:
         print("用法：run.py [--dry-run [秒数] | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
               " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
               f" [--game {{{','.join(game_choices)}}}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
-              "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，默认 0.70）。\n"
+              "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，不传则用默认半力度）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
