@@ -590,7 +590,7 @@ def main():
               " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
               f" [--game {{{','.join(game_choices)}}}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
-              "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，不传则用默认半力度）。\n"
+              "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，不传则用默认力度 0.70）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
