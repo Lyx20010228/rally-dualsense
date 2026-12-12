@@ -84,4 +84,36 @@ class Dr2IntegrationTests(unittest.TestCase):
             self.assertEqual(run.main(), 0)
         # 不带 --trigger-scale 时传 None，由 simulate 自己的默认值生效，
         # 免得这里写死一个数字把模块默认力度盖掉
-        dry_run.assert_called_once_with(3.0, 1.6, trigger_scale=None, game="dr2")
+        dry_run.assert_called_once_with(3.0, 1.6, trigger_scale=None, game="dr2", crash_mode="strong")
+
+class TestCrashDemo(unittest.TestCase):
+    def test_demo_without_telemetry(self):
+        with patch("sys.argv", ["run.py", "--crash-demo"]), patch.object(run, "live") as live,                 patch.object(run, "crash_demo", return_value=0) as demo:
+            self.assertEqual(run.main(), 0)
+            demo.assert_called_once_with(1.6)
+            live.assert_not_called()
+
+    def test_only_dualsense_four_channels(self):
+        speakers = [SimpleNamespace(name="Surround", channels=4),
+                    SimpleNamespace(name="DualSense", channels=2)]
+        soundcard = SimpleNamespace(all_speakers=lambda: speakers)
+        self.assertIsNone(run.dualsense_endpoint(soundcard, None, None))
+        speakers.append(SimpleNamespace(name="DualSense", channels=4))
+        self.assertIs(run.dualsense_endpoint(soundcard, None, None).speaker, speakers[-1])
+
+    def test_demo_sequence(self):
+        waves = list(run.crash_samples(1.6))
+        self.assertEqual(len(waves), 5)
+        left, right, classic, strong, reverse = [w for name, w in waves]
+        self.assertFalse(any(left[1::2]))
+        self.assertFalse(any(right[::2]))
+        self.assertTrue(any(left[::2]) and any(right[1::2]))
+        self.assertTrue(classic != strong)
+        self.assertTrue(strong[::2] == reverse[::2])
+        self.assertTrue(strong[1::2] == [-v for v in reverse[1::2]])
+
+    def test_live_mode(self):
+        for mode in ("strong", "classic", "reverse"):
+            with patch("sys.argv", ["run.py", "--crash-mode", mode]), patch.object(run, "live") as live:
+                run.main()
+                self.assertEqual(live.call_args.kwargs["crash_mode"], mode)

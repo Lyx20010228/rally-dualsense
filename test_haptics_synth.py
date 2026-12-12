@@ -402,8 +402,8 @@ class TestCrash(unittest.TestCase):
 
 
 class TestCrashTransient(unittest.TestCase):
-    def test_envelopes_end_within_400_ms(self):
-        s = hs.HapticSynth()
+    def test_classic_envelopes_end_within_400_ms(self):
+        s = hs.HapticSynth(crash_mode="classic")
         s.fire_crash()
         s.render(1)
         self.assertGreater(s.e_crash, 0.99)
@@ -414,7 +414,7 @@ class TestCrashTransient(unittest.TestCase):
         self.assertEqual(s.e_crash_hi, 0.0)
 
     def test_transient_has_30_ms_onset_boost(self):
-        s = hs.HapticSynth(seed=777, gain=0.1)
+        s = hs.HapticSynth(seed=777, gain=0.1, crash_mode="classic")
         s.fire_crash()
         out = s.render(1)
         self.assertGreater(s.e_crash_hi, 0.0)
@@ -666,6 +666,57 @@ class TestPeakWriter(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             self.assertTrue(lines[1].startswith("dv t=1.020 dv=2500.0"))
             self.assertTrue(lines[2].startswith("CRASH "))
+
+class TestStrongCrash(unittest.TestCase):
+    def test_stronger_body_and_clean_release(self):
+        def body(mode):
+            s = hs.HapticSynth(gain=1.6, crash_mode=mode)
+            s.fire_crash()
+            y = s.render(1200)
+            self.assertLessEqual(max(map(abs, y)), 1.0)
+            if mode == "strong":
+                self.assertLess(max(map(abs, y[-60:])), 0.001)
+            return math.sqrt(sum(v*v for v in y[:1200])/1200)
+        self.assertGreater(body("strong"), 1.5 * body("classic"))
+
+    def test_phase_and_unchanged_driving(self):
+        a, b, c = [hs.HapticSynth(crash_mode=m) for m in ("strong", "reverse", "classic")]
+        for synth in (a, b, c):
+            synth.update(dict(rpm=3000, pedal=200, speed_kmh=90), 0)
+        normal = a.render(200)
+        self.assertEqual(normal, b.render(200))
+        self.assertEqual(normal, c.render(200))
+        inv = hs.HapticSynth(crash_mode="reverse")
+        inv.fire_crash()
+        y = inv.render(1200)
+        self.assertEqual(y[::2], [-v for v in y[1::2]])
+
+    def test_strength_and_chunk_independence(self):
+        prev = 0
+        for strength in (0.25, 0.5, 0.8, 1.0):
+            a, b = hs.HapticSynth(gain=1.6), hs.HapticSynth(gain=1.6)
+            a.fire_crash(strength)
+            b.fire_crash(strength)
+            y = a.render(1200)
+            self.assertTrue(y == sum((b.render(50) for _ in range(24)), []))
+            energy = sum(v*v for v in y)
+            self.assertGreater(energy, prev)
+            prev = energy
+
+class TestCrashSide(unittest.TestCase):
+    def test_only_clear_asymmetry_changes_balance(self):
+        for susp, side in [([0.5, 0, 0.5, 0], 0), ([0, 0.5, 0, 0.5], 1),
+                           ([0.5]*4, None), ([0.01, 0, 0, 0], None)]:
+            s = hs.HapticSynth()
+            s.update(dict(susp=[0]*4), 1)
+            s.update(dict(g_lat=5, susp=susp), 1.02)
+            y = s.render(600)
+            energy = [sum(v*v for v in y[i::2]) for i in range(2)]
+            if side is None:
+                self.assertEqual(*energy)
+            else:
+                self.assertGreater(energy[side], 1.4*energy[1-side])
+                self.assertGreater(energy[1-side], 0.3*energy[side])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

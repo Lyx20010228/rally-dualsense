@@ -249,7 +249,8 @@ class TestRunWiring(unittest.TestCase):
 
         seen = {}
 
-        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7"):
+        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7", crash_mode=None):
+            self.assertEqual(crash_mode, "strong")
             seen["exit_with_game"] = exit_with_game
             seen["seconds"] = seconds
             seen["trigger_scale"] = trigger_scale
@@ -273,7 +274,8 @@ class TestRunWiring(unittest.TestCase):
 
         seen = {}
 
-        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7"):
+        def fake_live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7", crash_mode=None):
+            self.assertEqual(crash_mode, "strong")
             seen["exit_with_game"] = exit_with_game
             seen["idle_exit"] = idle_exit
             return 0

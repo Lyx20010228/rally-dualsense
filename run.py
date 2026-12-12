@@ -131,13 +131,13 @@ def game_label(game):
     return launcher.GAMES[game]["display_name"]
 
 
-def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7"):
+def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7", crash_mode="strong"):
     if game != "wrc7":
         print(f"游戏={game_label(game)}", flush=True)
     sim = load_effects(trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
     state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
-    synth = hs.HapticSynth(gain=gain)
+    synth = hs.HapticSynth(gain=gain, crash_mode=crash_mode)
     # 时间以两倍速扫过假驾驶场景，8 秒的 60 Hz 样本能覆盖第 13 秒后的重刹。
     ticks = max(1, round(seconds * HZ))
     counts = (Counter(), Counter())
@@ -273,7 +273,40 @@ def dualsense_endpoint(soundcard, stop, playing):
     return None
 
 
-def audio_worker(pedals, seconds, gain, stop, playing, telemetry=None, frame_source=None):
+def crash_samples(gain):
+    """先分侧确认通道，再以相同种子和输入对比三种碰撞。"""
+    for label, mode, side in (("左握把", "strong", 0), ("右握把", "strong", 1),
+                              ("A 原版", "classic", None), ("B 加强同相（默认）", "strong", None),
+                              ("C 加强反相", "reverse", None)):
+        synth = hs.HapticSynth(gain=gain, crash_mode=mode)
+        synth.fire_crash(0.25 if side is not None else 1.0)
+        samples = hs.upsample(synth.render(hs.FS_GEN // 2))
+        if side is not None:
+            samples[1-side::2] = [0.0] * (len(samples) // 2)
+        yield label, samples
+
+
+def crash_demo(gain):
+    import numpy as np
+    import soundcard
+    endpoint = dualsense_endpoint(soundcard, threading.Event(), threading.Event())
+    if endpoint is None:
+        print("未发现四声道 DualSense。请用 USB 数据线连接并启用手柄音频设备。")
+        return 3
+    print(f"输出到 {endpoint.name}，请握住手柄。共五次，Ctrl+C 可停止。", flush=True)
+    with endpoint.player(hs.FS_OUT, 4, 3200) as stream:
+        for label, samples in crash_samples(gain):
+            print(label, flush=True)
+            data = np.zeros((hs.FS_OUT, 4), dtype=np.float32)
+            data[:len(samples)//2, 2:] = np.asarray(samples).reshape(-1, 2)
+            stream.play(data, hs.FS_OUT)
+            time.sleep(0.6)
+    print("对比完成。若左右检查都无反馈，请检查 USB 音频、静音状态和设备占用。")
+    return 0
+
+
+def audio_worker(pedals, seconds, gain, stop, playing, telemetry=None, frame_source=None,
+                 crash_mode="strong"):
     old_pad = hs._DPAD
     old_finder = ha.find_haptic_endpoint
     ole32 = None
@@ -289,7 +322,7 @@ def audio_worker(pedals, seconds, gain, stop, playing, telemetry=None, frame_sou
         hs._DPAD = pedals
         ha.find_haptic_endpoint = lambda sc: dualsense_endpoint(sc, stop, playing)
         rc = hs.run_device(seconds=seconds, gain=gain, telemetry=telemetry,
-                           frame_source=frame_source)
+                           frame_source=frame_source, crash_mode=crash_mode)
         if rc:
             print(f"音圈通道已跳过，状态码 {rc}", flush=True)
     except Exception as exc:
@@ -406,14 +439,14 @@ def status_worker(pending, stop):
             return
 
 
-def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7"):
+def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7", crash_mode="strong"):
     telemetry = wt
     if game == "dr2":
         import dr2_telemetry as telemetry
 
     game_exe = launcher.GAMES[game]["exe"] if game != "auto" else None
     game_target = game_exe or "任何已知 WRC 游戏进程"
-    print(f"WRC7-DualSense 构建 {hs.BUILD}（撞击/触觉已启用）", flush=True)
+    print(f"Rally-DualSense 构建 {hs.BUILD}（碰撞模式 {crash_mode}）", flush=True)
     if game != "wrc7":
         print(f"游戏={game_label(game)}", flush=True)
     pad_library, audio_ready = load_outputs()
@@ -440,7 +473,7 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
         if audio_ready:
             audio_thread = threading.Thread(target=audio_worker,
                                             args=(pedals, seconds, gain, stop, audio_playing,
-                                                  telemetry, frame_slot),
+                                                  telemetry, frame_slot, crash_mode),
                                             daemon=True)
             audio_thread.start()
 
@@ -567,6 +600,8 @@ def main():
     parser.add_argument("-h", "--help", action="store_true")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", nargs="?", type=float, const=8.0)
+    modes.add_argument("--crash-demo", action="store_true")
+    parser.add_argument("--crash-mode", choices=hs.CRASH_MODES, default="strong")
     modes.add_argument("--selftest", action="store_true")
     modes.add_argument("--find-game", action="store_true")
     parser.add_argument("-s", "--seconds", type=float)
@@ -593,6 +628,8 @@ def main():
               "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，不传则用默认力度 0.70）。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
+              "--crash-demo 无需游戏，依次测试左右握把、原版、加强同相和加强反相。\n"
+              "--crash-mode strong（默认加强）、classic（原版）、reverse（右侧碰撞反相）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
               "--find-game 只查找游戏目录与遥测补丁，不启动设备。\n"
               f"--game 可选 {'、'.join(game_choices)}（默认 wrc7；auto 仅匹配 WRC；DR2 必须显式选择）。\n"
@@ -615,15 +652,19 @@ def main():
         parser.error("空闲退出秒数无效")
     if not math.isfinite(args.gain) or args.gain < 0:
         parser.error("增益无效")
+    if args.crash_demo:
+        return crash_demo(args.gain)
     if args.test_crash:
         hs.TEST_CRASH = True
         print("测试模式：每 2.5 秒凭空触发一次撞击震动，用于确认撞击层到底有没有出声。", flush=True)
     if args.selftest:
         return selftest(trigger_scale=args.trigger_scale)
     if offline:
-        return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale, game=args.game)
+        return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale, game=args.game,
+                       crash_mode=args.crash_mode)
     return live(seconds, args.gain, args.wait, args.idle_exit,
-                exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game)
+                exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game,
+                crash_mode=args.crash_mode)
 
 
 if __name__ == "__main__":

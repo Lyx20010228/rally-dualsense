@@ -84,6 +84,9 @@ CRASH_STRENGTH_K = 0.8
 W_CRASH = 2.20           # 撞击层权重：短震也要明显压过常态
 # 撞击音色：低频体给「重」、高频瞬态给「硬」。系数集中在这里，
 # 实现与测试共用同一组定义——否则每调一次音色就得同步改一遍断言。
+CRASH_MODES = ("strong", "reverse", "classic")
+CRASH_HOLD = 0.090     # 满强度保持 90 ms，较轻碰撞缩短
+CRASH_RELEASE = 0.240  # 半余弦释放，末端平滑归零
 CRASH_LOW_HZ = 75.0      # 低频体频率
 CRASH_LOW_AMP = 1.00     # 低频体幅度
 CRASH_LOW_TAU = 0.105    # 低频体衰减时间常数（秒），越长尾巴越"重"
@@ -100,7 +103,7 @@ CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越�
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "2026-12-13-local"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "2026-12-13-impact"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 def engine_frequency(f0):
@@ -223,7 +226,15 @@ class HapticSynth(object):
 
     def __init__(self, fs=FS_GEN, cylinders=CYLINDERS, seed=20261202,
                  cutoff_engine=300.0, cutoff_road=110.0, cutoff_slip=170.0,
-                 gain=1.0, limit=MASTER_LIMIT, smoothing=0.02, peak_sink=_write_peak):
+                 gain=1.0, limit=MASTER_LIMIT, smoothing=0.02, peak_sink=_write_peak,
+                 crash_mode="strong"):
+        if crash_mode not in CRASH_MODES:
+            raise ValueError("未知碰撞模式")
+        self.crash_mode = crash_mode
+        self.crash_sign = -1.0 if crash_mode == "reverse" else 1.0
+        self.crash_left = self.crash_right = 1.0
+        self.crash_age = 0
+        self.crash_level = 0.0
         self.peak_sink = peak_sink
         # smoothing 是 3 kHz 上逐样本一阶系数：0.02 ≈ 16 ms 时间常数，
         # 正好跟一帧 60 Hz 遥测对齐；给太大会有台阶声，给太慢手感会拖。
@@ -294,6 +305,7 @@ class HapticSynth(object):
 
     def fire_crash(self, strength=1.0):
         """凭空放一次撞击（--test-crash 用，纯排查手段）。"""
+        self.crash_left = self.crash_right = 1.0
         self.t_crash = max(self.t_crash, min(1.0, strength))
         self.n_crashes += 1
 
@@ -420,6 +432,15 @@ class HapticSynth(object):
         if not reset and score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
             if susp_peak > CRASH_SUSP_RATE:
                 self._log_peak("SUSP", 0.0, g_lat, g_lon, susp_peak, speed, now)
+            # 悬挂只提供方向线索。单侧明显占优时略收另一侧，正撞保留双手力度。
+            self.crash_left = self.crash_right = 1.0
+            if self.crash_mode != "classic" and susp_peak > SUSP_ACT_IMPACT:
+                bias = (act[0] - act[1]) / (act[0] + act[1])
+                attenuation = 0.30 * max(0.0, (abs(bias) - 0.4) / 0.6)
+                if bias > 0:
+                    self.crash_right -= attenuation
+                else:
+                    self.crash_left -= attenuation
             compression = 1.0 - math.exp(-CRASH_STRENGTH_K * (score - 1.0))
             self.t_crash = CRASH_STRENGTH_MIN + (1.0 - CRASH_STRENGTH_MIN) * compression
             self.last_crash_t = now
@@ -449,6 +470,7 @@ class HapticSynth(object):
         c = self.coeff
         decay_impact = math.exp(-1.0 / (0.075 * fs))    # 75 ms
         decay_shift = math.exp(-1.0 / (0.025 * fs))     # 25 ms：给 120 Hz 留够周期，频谱更集中
+        enhanced = self.crash_mode != "classic"
         decay_crash = math.exp(-1.0 / (CRASH_LOW_TAU * fs))   # 低频体：时间常数见 CRASH_LOW_TAU
         decay_crash_hi = math.exp(-1.0 / (CRASH_HI_TAU * fs))  # 高频瞬态
         soft_knee = self.limit * 0.85                   # 软膝起点
@@ -464,6 +486,12 @@ class HapticSynth(object):
                 self.t_impact = 0.0
             if self.t_crash > 0.0:           # 低频体与高频瞬态同时点火
                 self.e_crash = self.e_crash_hi = self.t_crash
+                if enhanced:
+                    # 首次触发从零相位出发。适度抬高较弱撞击，保留力度分级。
+                    self._crs_phase = self._crs_hi_phase = 0.0
+                    self.crash_level = math.sqrt(self.t_crash)
+                    self.crash_age = 0
+                    self.e_crash = self.e_crash_hi = self.crash_level
                 self.crash_hi_t = CRASH_HI_BOOST_T
                 self.t_crash = 0.0
             self.e_engine = smooth(self.e_engine, self.t_engine, c)
@@ -508,13 +536,25 @@ class HapticSynth(object):
             if self.e_crash > 0.0:
                 self._crs_phase = (self._crs_phase + CRASH_LOW_HZ * dt) % 1.0
                 crs = math.sin(2.0 * math.pi * self._crs_phase) * CRASH_LOW_AMP * self.e_crash
-                self.e_crash *= decay_crash
-                if self.e_crash < CRASH_TAIL_FLOOR:
-                    self.e_crash = 0.0
+                if enhanced:
+                    # 保持重击的主体，给瞬态留出余量，不靠持续限幅增大震感。
+                    crs *= 0.92
+                    self.crash_age += 1
+                    release = (self.crash_age * dt - CRASH_HOLD * self.crash_level) / CRASH_RELEASE
+                    if release >= 1.0:
+                        self.e_crash = 0.0
+                    elif release > 0.0:
+                        self.e_crash = self.crash_level * (0.5 + 0.5 * math.cos(math.pi * release))
+                else:
+                    self.e_crash *= decay_crash
+                    if self.e_crash < CRASH_TAIL_FLOOR:
+                        self.e_crash = 0.0
             if self.e_crash_hi > 0.0:
                 self._crs_hi_phase = (self._crs_hi_phase + CRASH_HI_HZ * dt) % 1.0
                 hi = (math.sin(2.0 * math.pi * self._crs_hi_phase) * CRASH_HI_AMP
                       + self.noise.next() * CRASH_HI_NOISE) * self.e_crash_hi
+                if enhanced:
+                    hi *= 0.65
                 crs += hi * (CRASH_HI_BOOST if self.crash_hi_t > 0.0 else 1.0)
                 self.e_crash_hi *= decay_crash_hi
                 if self.e_crash_hi < 1e-2:
@@ -561,9 +601,12 @@ class HapticSynth(object):
                 shift_duck = 0.2
             duck = crash_duck * shift_duck
             base = ((W_ENGINE * eng + W_IMPACT * imp + W_SLIP * sl * trem) * duck
-                    + W_SHIFT * shf * crash_duck + W_CRASH * crs)
-            l = self.dc[0].process((base + W_ROAD * road_l * duck) * self.gain * MIX_GAIN)
-            r = self.dc[1].process((base + W_ROAD * road_r * duck) * self.gain * MIX_GAIN)
+                    + W_SHIFT * shf * crash_duck)
+            # 仅反转右侧碰撞层，保留引擎、换挡、路面和打滑的原始相位。
+            left = base + self.crash_left * W_CRASH * crs + W_ROAD * road_l * duck
+            right = base + self.crash_sign * self.crash_right * W_CRASH * crs + W_ROAD * road_r * duck
+            l = self.dc[0].process(left * self.gain * MIX_GAIN)
+            r = self.dc[1].process(right * self.gain * MIX_GAIN)
             # 软膝限幅：0.85 以下完全线性，之上平滑压到 ±limit。
             # 撞击层必须够狠，但硬削顶会产生新的杂音，所以用 tanh 过渡代替直接切平。
             if l > soft_knee or l < -soft_knee:
@@ -815,7 +858,7 @@ def selftest():
     return 0
 
 
-def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
+def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_mode="strong"):
     """真机：遥测 → 合成 → 写 DualSense 3/4 声道。需要 soundcard。
 
     telemetry 传 dr2_telemetry 时改走原生 UDP 源；缺省仍读 WRC 共享内存，
@@ -857,7 +900,7 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
     device_blocks = 4
     writer = PeakWriter()
     try:
-        synth = HapticSynth(gain=gain, peak_sink=writer.submit)
+        synth = HapticSynth(gain=gain, peak_sink=writer.submit, crash_mode=crash_mode)
         with spk.player(samplerate=FS_OUT, channels=4,
                         blocksize=block * UPSAMPLE * device_blocks) as play:
             while True:
