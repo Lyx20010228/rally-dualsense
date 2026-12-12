@@ -324,7 +324,9 @@ class HapticSynth(object):
             act[1] = (d[1] + d[3]) / 2.0      # 右侧 FR+RR
             speed_gate = min(1.0, speed / 12.0)   # 静止时不该有路面震
             for i in (0, 1):
-                self.t_road[i] = min(1.6, act[i] * 0.55) * speed_gate
+                # 小幅行程保留原斜率，重颠簸平滑逼近上限。
+                x = act[i] * 0.55 / 1.6
+                self.t_road[i] = 1.6 * x / math.hypot(1.0, x) * speed_gate
             if max(act) > SUSP_ACT_IMPACT and (now - self.last_impact_t) >= IMPACT_REFRACTORY:
                 self.t_impact = 1.0
                 self.last_impact_t = now
@@ -333,8 +335,9 @@ class HapticSynth(object):
 
         # 打滑：轮速 − 车速 的超出量
         excess = 0.0
-        for w in (sig.get("wheel_speed") or [0.0]):
-            excess = max(excess, w * WHEEL_RADIUS_M - speed)
+        if sig.get("wheel_valid", True):
+            for w in sig.get("wheel_speed") or ():
+                excess = max(excess, w * WHEEL_RADIUS_M - speed)
         self.t_slip = 0.0 if excess <= SLIP_EXCESS_MS else min(1.0, (excess - SLIP_EXCESS_MS) / 6.0)
 
         # 撞墙/撞树：横向或纵向大 G、速度骤降，任一命中即触发一次强振动。

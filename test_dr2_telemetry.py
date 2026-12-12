@@ -56,6 +56,12 @@ class TestDR2Telemetry(unittest.TestCase):
         self.assertIsNotNone(frame, f"实测帧 {index} 解析失败")
         return frame
 
+    def test_wheel_validity(self):
+        for speed, fake, valid in ((15, False, True), (15, True, False), (0, False, False)):
+            frame = self.frame(0, dict.fromkeys(range(25, 29), speed))
+            frame.wheel_fake = fake
+            self.assertIs(dr2.to_signals(frame)["wheel_valid"], valid)
+
     def test_frame_layout_and_units(self):
         """按字段索引解析，负悬挂偏移和原生轮序均保留。"""
         # 选一帧四轮轮速不全相同的实测数据，避免错误重排被对称值掩盖。

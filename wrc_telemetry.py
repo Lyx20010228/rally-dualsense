@@ -180,6 +180,7 @@ def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
         "wheel_speed": [frame.wheel_raw[i] for i in WHEEL_ORDER],
         "lock": lock,
         "slip": slip,
+        "wheel_valid": True,
         "lock_any": any(lock),
         "slip_any": any(slip),
         "version_ok": frame.version == SUPPORTED_VERSION,
@@ -252,8 +253,9 @@ class TelemetryState(object):
             self.slip = False
             self.lock = False
             return 0, 0, 0.0
-        self.slip = bool(sig.get("slip_any"))
-        self.lock = bool(sig.get("lock_any"))
+        valid = sig.get("wheel_valid", True)
+        self.slip = valid and bool(sig.get("slip_any"))
+        self.lock = valid and bool(sig.get("lock_any"))
         if self.detector.update(sig["gear"], now):
             self.shift_until = now + self.shift_ms / 1000.0
             self.shift_count += 1

@@ -605,5 +605,28 @@ class TestShiftConsistency(unittest.TestCase):
         s.update(dict(gear=4), 1.3, shifted=True)
         self.assertEqual(s.n_shifts, 1)
 
+class TestRoadAndGrip(unittest.TestCase):
+    def test_road_range(self):
+        prev = 0
+        for activity in (1, 2.9, 5, 8, 15):
+            s = hs.HapticSynth()
+            s.update(dict(speed_kmh=72), 0)
+            s.update(dict(speed_kmh=72, susp=[activity*0.02]*4), 0.02)
+            self.assertTrue(prev < s.t_road[0] < 1.6)
+            prev = s.t_road[0]
+
+    def test_untrusted_wheels(self):
+        s = hs.HapticSynth()
+        t = hs.wt.TelemetryState()
+        for valid in (True, False, True):
+            data = dict(gear=2, rpm=3000, pedal=170, rpm_ratio=0.4, speed_kmh=72,
+                        wheel_speed=[140]*4, wheel_valid=valid, slip_any=True, lock_any=True)
+            now = (s._last_valid_t or 0) + 0.02
+            s.update(data, now)
+            t.update(data, now)
+            self.assertEqual((s.t_slip > 0, t.slip, t.lock), (valid,)*3)
+        s.update(dict(speed_kmh=0, wheel_valid=False), 0.08)
+        self.assertEqual(s.n_crashes, 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

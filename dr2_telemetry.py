@@ -241,6 +241,7 @@ def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
 
         "lock": lock,
         "slip": slip,
+        "wheel_valid": not frame.wheel_fake and frame.wheel_frame_valid,
         "lock_any": any(lock),
         "slip_any": any(slip),
         "version_ok": True,
