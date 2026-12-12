@@ -628,5 +628,44 @@ class TestRoadAndGrip(unittest.TestCase):
         s.update(dict(speed_kmh=0, wheel_valid=False), 0.08)
         self.assertEqual(s.n_crashes, 1)
 
+class TestPeakWriter(unittest.TestCase):
+    def test_slow_disk_and_overflow(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+
+        def slow(*args):
+            started.set()
+            release.wait(3)
+            raise OSError("磁盘不可写")
+
+        with patch.object(hs, "_write_peak", side_effect=slow):
+            writer = hs.PeakWriter(capacity=2)
+            try:
+                s = hs.HapticSynth(peak_sink=writer.submit)
+                s.update(dict(speed_kmh=180), 1)
+                s.update(dict(speed_kmh=0), 1.02)
+                self.assertTrue(started.wait(1))
+                for i in range(100):
+                    writer.submit("test", "ignored")
+                self.assertGreater(writer.dropped, 0)
+            finally:
+                release.set()
+                writer.close()
+            self.assertFalse(writer.thread.is_alive())
+
+    def test_close_drains_and_preserves_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "peaks.log")
+            writer = hs.PeakWriter()
+            with patch.object(hs, "_log_path", return_value=path):
+                s = hs.HapticSynth(peak_sink=writer.submit)
+                s.update(dict(speed_kmh=180), 1)
+                s.update(dict(speed_kmh=0), 1.02)
+            writer.close()
+            lines = Path(path).read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[1].startswith("dv t=1.020 dv=2500.0"))
+            self.assertTrue(lines[2].startswith("CRASH "))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

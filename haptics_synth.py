@@ -32,6 +32,8 @@ import argparse
 import math
 import os
 import struct
+import threading
+import queue
 import sys
 import time
 import wave
@@ -171,6 +173,48 @@ def _log_path():
 
 # ------------------------------------------------------------------ 合成器
 
+def _write_peak(path, line):
+    with open(path, "a", encoding="utf-8") as fp:
+        if fp.tell() == 0:
+            fp.write(time.strftime("# session start %Y-%m-%d %H:%M:%S\n"))
+        fp.write(line)
+
+
+class PeakWriter:
+    """设备模式下单独写盘，队列满时丢弃标定数据，绝不等待磁盘。"""
+
+    def __init__(self, capacity=128):
+        self.pending = queue.Queue(maxsize=capacity)
+        self.stopping = threading.Event()
+        self.dropped = 0
+        self.thread = threading.Thread(target=self._run, name="peak-log", daemon=True)
+        self.thread.start()
+
+    def submit(self, path, line):
+        if self.stopping.is_set():
+            return
+        try:
+            self.pending.put_nowait((path, line))
+        except queue.Full:
+            self.dropped += 1
+
+    def _run(self):
+        while not self.stopping.is_set() or not self.pending.empty():
+            try:
+                item = self.pending.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            try:
+                _write_peak(*item)
+            except OSError:
+                self.dropped += 1
+
+    def close(self):
+        # 生产者已停止，尽量排空。磁盘失去响应时仍允许程序退出。
+        self.stopping.set()
+        self.thread.join(timeout=1.0)
+
+
 class HapticSynth(object):
     """遥测 → 音圈波形。update() 喂 60 Hz 遥测，render() 出 3 kHz 立体声。"""
 
@@ -179,7 +223,8 @@ class HapticSynth(object):
 
     def __init__(self, fs=FS_GEN, cylinders=CYLINDERS, seed=20261202,
                  cutoff_engine=300.0, cutoff_road=110.0, cutoff_slip=170.0,
-                 gain=1.0, limit=MASTER_LIMIT, smoothing=0.02):
+                 gain=1.0, limit=MASTER_LIMIT, smoothing=0.02, peak_sink=_write_peak):
+        self.peak_sink = peak_sink
         # smoothing 是 3 kHz 上逐样本一阶系数：0.02 ≈ 16 ms 时间常数，
         # 正好跟一帧 60 Hz 遥测对齐；给太大会有台阶声，给太慢手感会拖。
         self.fs = fs
@@ -269,11 +314,9 @@ class HapticSynth(object):
             if count >= 2:
                 return
         try:
-            with open(_log_path(), "a", encoding="utf-8") as fp:
-                if fp.tell() == 0:
-                    fp.write(time.strftime("# session start %Y-%m-%d %H:%M:%S\n"))
-                fp.write("%s t=%.3f dv=%.1f g_lat=%.2f g_lon=%.2f susp_rate=%.2f speed=%.1f\n"
-                         % (kind, now, dv, g_lat, g_lon, susp_rate, speed * 3.6))
+            line = ("%s t=%.3f dv=%.1f g_lat=%.2f g_lon=%.2f susp_rate=%.2f speed=%.1f\n"
+                    % (kind, now, dv, g_lat, g_lon, susp_rate, speed * 3.6))
+            self.peak_sink(_log_path(), line)
         except OSError:
             return
         if kind == "dv":
@@ -798,7 +841,6 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
     print("输出端点：%s（%s 声道）" % (spk.name, spk.channels))
 
     tm = telemetry or wt
-    synth = HapticSynth(gain=gain)
     # UDP 端口只能被一个 socket 绑定，主循环会把自己的帧槽传进来共用；
     # 没传时才自己开数据源（WRC 共享内存可多进程读，不受此限）。
     reader = frame_source if frame_source is not None else (
@@ -813,7 +855,9 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
     # 关键：设备缓冲给到 4 块（约 67 ms）。之前按 16.7 ms 一块喂，主线程一抖就欠载，
     # 欠载的表现就是「滋啦滋啦」的掉音，同时把震感削掉——缓冲太小是罪魁。
     device_blocks = 4
+    writer = PeakWriter()
     try:
+        synth = HapticSynth(gain=gain, peak_sink=writer.submit)
         with spk.player(samplerate=FS_OUT, channels=4,
                         blocksize=block * UPSAMPLE * device_blocks) as play:
             while True:
@@ -876,12 +920,14 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
                     break
     except KeyboardInterrupt:
         pass
+    finally:
+        writer.close()
+        close = getattr(reader, "close", None)
+        if close is not None:
+            close()
     dur = max(1e-6, time.monotonic() - t0)
     print("结束：%.1f 秒，冲击 %d 次，换挡 %d 次，峰值 %.3f"
           % (dur, synth.n_impacts, synth.n_shifts, synth.peak))
-    close = getattr(reader, "close", None)
-    if close is not None:
-        close()
     return 0
 
 
