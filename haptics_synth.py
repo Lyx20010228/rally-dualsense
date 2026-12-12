@@ -216,7 +216,6 @@ class HapticSynth(object):
 
         self.susp_prev = None
         self.gear_prev = None
-        self.last_t = None
 
         self.shift_left = 0       # 换挡还要发几个咔哒
         self.shift_timer = 0.0
@@ -280,25 +279,23 @@ class HapticSynth(object):
         """喂一帧 to_signals() 的结果。sig 为 None 表示无遥测 → 逐渐静音。"""
         if now is None:
             now = time.monotonic()
-        dt = 0.0167 if self.last_t is None else max(1e-3, min(0.5, now - self.last_t))
-        self.last_t = now
-
+        # 空帧只让包络淡出。微分的两端都必须是有效遥测。
+        dt = None if self._last_valid_t is None else now - self._last_valid_t
         if sig is None:
-            self.t_engine = 0.0
+            self.t_engine = self.t_slip = 0.0
             self.t_road = [0.0, 0.0]
-            self.t_slip = 0.0
-            self.susp_prev = None
-            # 断流久了必须作废速度基线。否则恢复后的第一帧拿断流前的车速跟新车速做差，
-            # 而 dt 只有一帧（上面 last_t 刚更新过），40 m/s 的落差会算成两千多 m/s²，
-            # 越过 CRASH_DV_HARD 直接凭空震一下。
-            # 短于 GAP_RESET_S 的丢包不清：那里面可能夹着真撞击，清了就漏。
-            gap = (now - self._last_valid_t) if self._last_valid_t is not None else 0.0
-            if gap >= GAP_RESET_S:
-                self.speed_prev = None
-                self.dv_hist.clear()
+            if dt is not None and dt >= GAP_RESET_S:
                 self._skip_crash = True
             return
 
+        reset = self._skip_crash or (dt is not None and not 0 < dt < GAP_RESET_S)
+        if reset:
+            self.speed_prev = self.susp_prev = None
+            self.dv_hist.clear()
+            self.t_road = [0.0, 0.0]
+            if dt <= 0:
+                self.last_crash_t = self.last_impact_t = -1e9
+        self._skip_crash = False
         self._last_valid_t = now
 
         rpm = float(sig.get("rpm") or 0.0)
@@ -355,9 +352,7 @@ class HapticSynth(object):
         # 绝对 G 阈值不可靠——遥测的加速度字段量纲/是否有值都待确认，
         # 而速度是实打实的。重刹车是持续减速（单帧 ≈ 平均），撞墙是一帧之内速度被打掉
         # （单帧 >> 平均），比值能把两者分开，且完全不依赖加速度的量纲。
-        skip_crash = self._skip_crash
-        self._skip_crash = False
-        if self.speed_prev is not None and dt > 1e-4 and not skip_crash:
+        if self.speed_prev is not None and dt > 1e-4:
             dv = (self.speed_prev - speed) / dt      # 减速为正
             if dv > self.peak_dv:
                 self.peak_dv = dv
@@ -374,7 +369,7 @@ class HapticSynth(object):
                 self.dv_hist.pop(0)
         self.speed_prev = speed
 
-        if score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
+        if not reset and score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
             self.t_crash = min(1.0, 0.6 + 0.4 * score)
             self.last_crash_t = now
             self.n_crashes += 1

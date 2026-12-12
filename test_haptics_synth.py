@@ -520,6 +520,24 @@ class TestIdleLift(unittest.TestCase):
         f0 = 6000.0 / 60.0 * (s.cylinders / 2.0)          # = 200 Hz
         self.assertGreater(hs.goertzel(left, f0), hs.goertzel(left, f0 * 0.5 + 60.0))
 
+class TestValidClock(unittest.TestCase):
+    def test_short_gap(self):
+        for final, crashes in [(102.6, 0), (18, 1)]:
+            s = hs.HapticSynth()
+            s.update(dict(speed_kmh=108), 1)
+            for i in range(1, 9):
+                s.update(None, 1 + i/60)
+            s.update(dict(speed_kmh=final, susp=[0.3]*4), 1.15)
+            self.assertAlmostEqual(s.peak_dv, (108-final)/3.6/0.15)
+            self.assertEqual(s.n_crashes, crashes)
+            self.assertAlmostEqual(s.t_road[0], s.t_road[1])
+            self.assertGreater(s.t_road[0], 0)
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    def test_discontinuities(self):
+        for t in (1.0, 0.9, 1 + hs.GAP_RESET_S, 4):
+            s = hs.HapticSynth()
+            s.update(dict(speed_kmh=180), 1)
+            s.update(dict(speed_kmh=30, susp=[1]*4, g_lat=5), t)
+            self.assertEqual((s.n_crashes, s.n_impacts, s.peak_dv), (0, 0, 0))
+            s.update(dict(speed_kmh=5, susp=[1]*4), t + 0.02)
+            self.assertEqual(s.n_crashes, 1)
