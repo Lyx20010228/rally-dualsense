@@ -150,6 +150,35 @@ class TestDecimEdge(unittest.TestCase):
         out = p.process_block([0.1] * (77 * 2), channels=2)
         self.assertEqual(len(out), 77 * 2)
 
+class TestStreamingInterpolator(unittest.TestCase):
+    def test_equivalent_to_whole_buffer(self):
+        import random
+        import haptics_synth as hs
+        rng = random.Random(42)
+        waves = [[math.sin(2*math.pi*f*i/3000) for i in range(511)]
+                 for f in (75, 120, 200)]
+        waves += [[math.sin(0.001*i*i) for i in range(511)],
+                  [rng.uniform(-1, 1) for _ in range(511)],
+                  [float(i == 49) for i in range(511)]]
+        for wave in waves:
+            stereo = [v for pair in zip(wave, reversed(wave)) for v in pair]
+            expected = hs.upsample(stereo)
+            for block in (1, 17, 50, 100):
+                stream = hs.StreamingUpsampler()
+                actual = []
+                for start in range(0, len(stereo), block*2):
+                    actual.extend(stream.process(stereo[start:start+block*2]))
+                actual.extend(stream.flush())
+                self.assertEqual(len(actual), len(expected))
+                self.assertTrue(actual == expected, '跨块波形与整段不一致')
+                self.assertEqual(stream.flush(), [])
+
+    def test_short_tail(self):
+        import haptics_synth as hs
+        for n in (1, 2):
+            stream = hs.StreamingUpsampler(4)
+            self.assertEqual(stream.process([1, -1]*n), [])
+            self.assertEqual(stream.flush(), [1, -1]*n*4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

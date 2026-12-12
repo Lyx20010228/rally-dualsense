@@ -581,15 +581,39 @@ def upsample(interleaved, factor=UPSAMPLE):
     线性插值的第一镜像只有约 −13 dB，对噪声类信号会漏出一片 1.5~4 kHz 的沙沙声；
     三次核在同样倍率下把镜像压到 −40 dB 以下，听感干净得多。
     """
+    return _interpolate(interleaved, factor, 0, len(interleaved) // 2)
+
+
+class StreamingUpsampler:
+    """保留一个历史点，推迟最后两段，等下一块提供插值右邻点。"""
+
+    def __init__(self, factor=UPSAMPLE):
+        self.factor = factor
+        self.tail = []
+
+    def process(self, block):
+        data = self.tail + list(block)
+        if len(data) % 2:
+            raise ValueError("需要交错的左右声道")
+        # 首块左边界复制首点；之后尾部三帧中的第一帧已经输出。
+        start = int(len(self.tail) == 6)
+        stop = max(start, len(data) // 2 - 2)
+        self.tail = data[-6:]
+        return _interpolate(data, self.factor, start, stop)
+
+    def flush(self):
+        data, self.tail = self.tail, []
+        return _interpolate(data, self.factor, int(len(data) == 6), len(data) // 2)
+
+
+def _interpolate(interleaved, factor, start, stop):
     n = len(interleaved) // 2
-    if n < 3:
-        return list(interleaved)
     left = interleaved[0::2]
     right = interleaved[1::2]
-    out = [0.0] * (n * factor * 2)
+    out = [0.0] * ((stop - start) * factor * 2)
     for ch, c in ((0, left), (1, right)):
         o = ch
-        for i in range(n):
+        for i in range(start, stop):
             p0 = c[i - 1] if i > 0 else c[0]
             p1 = c[i]
             p2 = c[i + 1] if i + 1 < n else c[-1]
@@ -782,6 +806,7 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
     reader = frame_source if frame_source is not None else (
         tm.UdpReader() if hasattr(tm, "UdpReader") else tm.ShmReader())
     shifter = wt.ShiftDetector()
+    stream = StreamingUpsampler()
     t0 = time.monotonic()
     frames_written = 0
     last_test = -1e9
@@ -838,7 +863,10 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
                 STATUS["crashes"] = synth.n_crashes
                 STATUS["peak_g"] = synth.peak_g
                 STATUS["peak_dv"] = synth.peak_dv
-                up = upsample(low, UPSAMPLE)
+                up = stream.process(low)
+                finished = seconds and (now - t0) >= seconds
+                if finished:
+                    up.extend(stream.flush())
                 # 4 声道交错：1/2 静音，3/4 触觉
                 out = []
                 for i in range(0, len(up), 2):
@@ -846,7 +874,7 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
                 play.play(numpy.asarray(out, dtype=numpy.float32).reshape(-1, 4),
                           samplerate=FS_OUT)
                 frames_written += block
-                if seconds and (now - t0) >= seconds:
+                if finished:
                     break
     except KeyboardInterrupt:
         pass
