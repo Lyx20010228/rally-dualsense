@@ -221,7 +221,7 @@ class HapticSynth(object):
         self.f0_target = 0.0
 
         self.susp_prev = None
-        self.gear_prev = None
+        self.shifter = wt.ShiftDetector()
 
         self.shift_left = 0       # 换挡还要发几个咔哒
         self.shift_timer = 0.0
@@ -281,7 +281,7 @@ class HapticSynth(object):
 
     # ---------------- 遥测输入
 
-    def update(self, sig, now=None):
+    def update(self, sig, now=None, *, shifted=None):
         """喂一帧 to_signals() 的结果。sig 为 None 表示无遥测 → 逐渐静音。"""
         if now is None:
             now = time.monotonic()
@@ -384,14 +384,13 @@ class HapticSynth(object):
                 self.last_impact_t = now
                 self.n_impacts += 1
 
-        # 换挡：挡位跳变 → 三连咔哒
-        gear = sig.get("gear")
-        if gear is not None and self.gear_prev is not None and gear != self.gear_prev:
+        # 实时模式消费已确认的换挡，离线回放使用相同的去抖规则。
+        if shifted is None and sig.get("gear") is not None:
+            shifted = self.shifter.update(sig["gear"], now)
+        if shifted:
             self.shift_left = SHIFT_CLICKS
             self.shift_timer = 0.0
             self.n_shifts += 1
-        if gear is not None:
-            self.gear_prev = gear
 
         self.g_lon = float(sig.get("g_lon") or 0.0)
 
@@ -853,8 +852,8 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None):
                             frame_cursor += pdt
                     for frame, t_i in zip(batch, times):
                         sig = tm.to_signals(frame, *wt.pad_pedals(_pad()))
-                        shifter.update(sig["gear"], t_i)
-                        synth.update(sig, t_i)
+                        shifted = shifter.update(sig["gear"], t_i)
+                        synth.update(sig, t_i, shifted=shifted)
                 low = synth.render(block)
                 STATUS["crashes"] = synth.n_crashes
                 STATUS["peak_g"] = synth.peak_g

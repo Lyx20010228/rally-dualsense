@@ -200,7 +200,7 @@ class ShiftDetector(object):
 
     def __init__(self, min_interval_ms=120.0):
         self.last_gear = None
-        self.last_ts = 0.0
+        self.last_ts = -math.inf  # 去抖从首次真实换挡起算，兼容零时刻回放
         self.min_interval = min_interval_ms / 1000.0
         self.count = 0
 

@@ -142,7 +142,8 @@ class TestShiftDetector(unittest.TestCase):
 
     def test_debounce(self):
         d = wt.ShiftDetector(min_interval_ms=200)
-        d.update(1, now=0.0)
+        d.update(0, now=0.0)
+        self.assertTrue(d.update(1, now=0.01))
         self.assertFalse(d.update(2, now=0.05))   # 太密，忽略
         self.assertTrue(d.update(2, now=0.30))
 

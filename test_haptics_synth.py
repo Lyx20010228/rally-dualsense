@@ -582,5 +582,28 @@ class TestEngineSweep(unittest.TestCase):
             self.assertGreaterEqual(current+1e-9, previous)
             previous = current
 
+class TestShiftConsistency(unittest.TestCase):
+    def test_bounce_and_downshifts(self):
+        for frames, expected in [
+            ([(1, 3), (1.1, 4), (1.15, 3), (1.18, 4), (1.25, 4)], 1),
+            ([(1, 5), (1.1, 4), (1.23, 3), (1.37, 2)], 3),
+            ([(1, 3), (1.1, 4), (1.13, 0), (1.16, 4), (1.3, 4)], 1),
+        ]:
+            s = hs.HapticSynth()
+            detector = hs.wt.ShiftDetector()
+            for t, gear in frames:
+                s.update(dict(gear=gear), t)
+                detector.update(gear, t)
+                self.assertEqual(s.n_shifts, detector.count)
+            self.assertEqual(s.n_shifts, expected)
+
+    def test_external_event_wins(self):
+        s = hs.HapticSynth()
+        s.update(dict(gear=3), 1, shifted=False)
+        s.update(dict(gear=4), 1.2, shifted=False)
+        self.assertEqual(s.n_shifts, 0)
+        s.update(dict(gear=4), 1.3, shifted=True)
+        self.assertEqual(s.n_shifts, 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
