@@ -77,6 +77,8 @@ CRASH_DV_RATIO = 2.0     # 普通速度骤降必须明显高于近期平均减�
 CRASH_DV_HARD = 120.0    # 猛烈骤降直接判撞，不走比值门槛
 CRASH_REFRACTORY = 0.45  # 撞击不应期（秒）
 CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
+CRASH_STRENGTH_MIN = 0.25
+CRASH_STRENGTH_K = 0.8
 W_CRASH = 2.20           # 撞击层权重：短震也要明显压过常态
 # 撞击音色：低频体给「重」、高频瞬态给「硬」。系数集中在这里，
 # 实现与测试共用同一组定义——否则每调一次音色就得同步改一遍断言。
@@ -323,13 +325,6 @@ class HapticSynth(object):
                 self.t_impact = 1.0
                 self.last_impact_t = now
                 self.n_impacts += 1
-            # 悬挂剧烈冲击（撞树/上路肩被打断）也是撞击的旁证：
-            # 速度判据在低速蹭撞时可能不够响，这条兜住。
-            if max(act) > CRASH_SUSP_RATE and (now - self.last_crash_t) >= CRASH_REFRACTORY:
-                self.t_crash = max(self.t_crash, 0.85)
-                self.last_crash_t = now
-                self.n_crashes += 1
-                self._log_peak("SUSP", 0.0, 0.0, 0.0, max(act), speed, now)
         self.susp_prev = list(susp)
 
         # 打滑：轮速 − 车速 的超出量
@@ -345,8 +340,12 @@ class HapticSynth(object):
         g_sum = math.sqrt(g_lat * g_lat + g_lon * g_lon)
         if g_sum > self.peak_g:
             self.peak_g = g_sum
-        susp_peak = max(act) if act else 0.0
+        susp_peak = max(act)
         score = max(g_lat / CRASH_G_LAT, g_lon / CRASH_G_LON)
+
+        # 同一帧取最强通道，避免悬挂先触发冷却而掩盖更强的撞击。
+        if susp_peak > CRASH_SUSP_RATE:
+            score = max(score, susp_peak / CRASH_SUSP_RATE)
 
         # 判撞主通道：**单帧冲击 vs 近期平均减速**。
         # 绝对 G 阈值不可靠——遥测的加速度字段量纲/是否有值都待确认，
@@ -361,8 +360,7 @@ class HapticSynth(object):
             base = self.dv_avg()
             if ((dv >= CRASH_DV_HARD or (dv >= CRASH_DV_MIN and dv >= CRASH_DV_RATIO * base))
                     and (now - self.last_crash_t) >= CRASH_REFRACTORY):
-                impulse = min(3.0, dv / max(CRASH_DV_MIN, 1e-6) / 4.0)
-                score = max(score, 1.0 + impulse)
+                score = max(score, dv / CRASH_DV_MIN)
                 self._log_peak("CRASH", dv, g_lat, g_lon, susp_peak, speed, now)
             self.dv_hist.append(dv)
             if len(self.dv_hist) > 6:
@@ -370,7 +368,10 @@ class HapticSynth(object):
         self.speed_prev = speed
 
         if not reset and score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
-            self.t_crash = min(1.0, 0.6 + 0.4 * score)
+            if susp_peak > CRASH_SUSP_RATE:
+                self._log_peak("SUSP", 0.0, g_lat, g_lon, susp_peak, speed, now)
+            compression = 1.0 - math.exp(-CRASH_STRENGTH_K * (score - 1.0))
+            self.t_crash = CRASH_STRENGTH_MIN + (1.0 - CRASH_STRENGTH_MIN) * compression
             self.last_crash_t = now
             self.n_crashes += 1
             # 撞上同时补一记 55 Hz 冲击，让触感有「硬物」层

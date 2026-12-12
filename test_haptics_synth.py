@@ -541,3 +541,28 @@ class TestValidClock(unittest.TestCase):
             self.assertEqual((s.n_crashes, s.n_impacts, s.peak_dv), (0, 0, 0))
             s.update(dict(speed_kmh=5, susp=[1]*4), t + 0.02)
             self.assertEqual(s.n_crashes, 1)
+
+class TestCrashScale(unittest.TestCase):
+    def test_severity_survives_mix(self):
+        for channel in ('g_lat', 'g_lon', 'speed_kmh', 'susp'):
+            with self.subTest(channel=channel):
+                prev = (0, 0)
+                for level in (1.05, 1.8, 3):
+                    s = hs.HapticSynth()
+                    s.update(dict(speed_kmh=180), 0)
+                    signals = dict(g_lat=level*hs.CRASH_G_LAT, g_lon=level*hs.CRASH_G_LON,
+                                   speed_kmh=180-level*hs.CRASH_DV_MIN*0.01*3.6,
+                                   susp=[level*hs.CRASH_SUSP_RATE*0.01]*4)
+                    s.update({**dict(speed_kmh=180), channel: signals[channel]}, 0.01)
+                    self.assertEqual(s.n_crashes, 1)
+                    y = s.render(s.fs//10)
+                    rms = math.sqrt(sum(x*x for x in y)/len(y))
+                    peak = max(map(abs, y))
+                    self.assertGreater(rms, prev[0])
+                    self.assertGreater(peak, prev[1])
+                    if level < 3:
+                        self.assertLess(s.n_clipped, len(y)*0.01)
+                    prev = rms, peak
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
