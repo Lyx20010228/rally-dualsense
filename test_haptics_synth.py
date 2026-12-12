@@ -564,5 +564,23 @@ class TestCrashScale(unittest.TestCase):
                         self.assertLess(s.n_clipped, len(y)*0.01)
                     prev = rms, peak
 
+class TestEngineSweep(unittest.TestCase):
+    def test_slow_and_fast_sweep(self):
+        freq = [hs.engine_frequency(rpm / 30) for rpm in range(800, 7001)]
+        self.assertTrue(all(0 < b-a < 0.07 for a, b in zip(freq, freq[1:])))
+        self.assertEqual(hs.engine_frequency(100), 100)
+        s = hs.HapticSynth()
+        s.update(dict(rpm=900), 0)
+        s.render(3000)
+        s.update(dict(rpm=7000), 0.02)
+        previous = 0
+        for _ in range(600):
+            phase = s.phase
+            s.render(1)
+            current = (s.phase-phase) % 1 * s.fs
+            self.assertAlmostEqual(current, hs.engine_frequency(s.f0))
+            self.assertGreaterEqual(current+1e-9, previous)
+            previous = current
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

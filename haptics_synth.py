@@ -101,10 +101,14 @@ SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重�
 BUILD = "2026-12-03d"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
-# 低转速补频：怠速 4 缸基频约 27 Hz，音圈跟不动只会「噗噗」响（停车时的滋啦）。
-# 低于 60 Hz 时按 40~60 Hz 区间平滑上抬，最多抬到两倍频。
-F0_LIFT_HI = 60.0
-F0_LIFT_LO = 40.0
+def engine_frequency(f0):
+    """低转最多倍频，中段每增加 10 Hz 上升 5 Hz，72 Hz 后恢复原频。"""
+    if f0 <= 24.0:
+        return 2.0 * f0
+    if f0 < 72.0:
+        return 36.0 + 0.5 * f0
+    return f0
+
 
 WHEEL_RADIUS_M = getattr(wt, "WHEEL_RADIUS_M", 0.32)
 
@@ -426,15 +430,7 @@ class HapticSynth(object):
             # --- 引擎：基频 + 谐波
             eng = 0.0
             if self.e_engine > 1e-4 and self.f0 > 1e-3:
-                # 低转速补频：怠速 4 缸约 27 Hz，音圈追不上（只剩机械「噗噗」声，
-                # 也就是停车时的滋啦）。40~60 Hz 区间平滑把基频抬到最多两倍，
-                # 不给音高跳变，但让它落在线圈能跟的频段。
-                f_use = self.f0
-                if f_use < F0_LIFT_HI:
-                    w = (F0_LIFT_HI - f_use) / (F0_LIFT_HI - F0_LIFT_LO)
-                    if w > 1.0:
-                        w = 1.0
-                    f_use = f_use * (1.0 + w)
+                f_use = engine_frequency(self.f0)
                 ph = self.phase * 2.0 * math.pi
                 for k in range(1, ENGINE_HARMONICS + 1):
                     eng += math.sin(ph * k) / (k ** 1.3)
