@@ -331,3 +331,18 @@ class TestDR2Telemetry(unittest.TestCase):
         # 4157 是原来的重度撞击；1291 是 CRASH_DV 从 150 降到 60 之后
         # 才救回来的中等撞击（悬挂速度 756 已过硬门槛）。
         self.assertEqual(crashes, [1291, 4157])
+
+class TestSynthReplay(unittest.TestCase):
+    def test_crash_frames_match_recordings(self):
+        import haptics_synth as hs
+        for filename, expected in [('dr2_capture.csv', [3180]), ('dr2_4wd.csv', [1291, 4157])]:
+            with self.subTest(capture=filename):
+                state = dr2.TelemetryState()
+                synth = hs.HapticSynth(peak_sink=lambda *args: None)
+                events = []
+                for i, (ts, values) in enumerate(load_capture(filename)):
+                    frame = dr2.parse(struct.pack("<66f", *values), seq=i+1, ts=ts)
+                    synth.update(dr2.to_signals(state.update(frame)), i * dr2.PACKET_DT)
+                    if synth.n_crashes > len(events):
+                        events.append(i)
+                self.assertEqual(events, expected)

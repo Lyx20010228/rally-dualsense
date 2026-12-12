@@ -100,7 +100,7 @@ CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越�
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "2026-12-03d"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "2026-12-13-local"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 def engine_frequency(f0):
@@ -524,7 +524,7 @@ class HapticSynth(object):
                 if self.crash_hi_t < 1e-12:  # 消除浮点余量，避免多增强一帧
                     self.crash_hi_t = 0.0
 
-            # --- 换挡：三连咔哒
+            # --- 换挡：连续咔哒
             shf = 0.0
             if self.e_shift > 1e-4:
                 # 咔哒基频 72 → 120 Hz：18 ms 的脉冲只能容纳 1.3 个 72 Hz 周期，
