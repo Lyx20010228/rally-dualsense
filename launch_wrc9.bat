@@ -1,18 +1,28 @@
 @echo off
+chcp 65001 >nul
 setlocal DisableDelayedExpansion
-rem Steam Æô¶¯ÏîÓÃ£ºÏÈÒş²ØÆğ´¥¾õ³ÌĞò£¬ÔÙÍ¬²½ÅÜÓÎÏ·±¾Ìå£¨%* ¾ÍÊÇ Steam ´«À´µÄ %command%£©¡£
-rem WRC 9 ×¨ÓÃÈë¿Ú¡£´úÂëÓë Python ¶¼ÔÚ±¾»ú¹Ì¶¨Ä¿Â¼£¬ÓÎÏ·×°ÔÚ F ÅÌ Steam ¿â¡£
-if not exist "E:\Apps\wrc7_dualsense\run.py" (
-    echo ÕÒ²»µ½ E:\Apps\wrc7_dualsense\run.py£¬ÅäÖÃÒÑÊ§Ğ§¡£
-    pause
-    exit /b 1
-)
-start "" /min "E:\Apps\Python312\python.exe" "E:\Apps\wrc7_dualsense\run.py" --game wrc9 --exit-with-game
+rem Steam å¯åŠ¨é¡¹ç”¨ï¼šå…ˆéšè—èµ·è§¦è§‰ç¨‹åºï¼Œå†åŒæ­¥è·‘æ¸¸æˆæœ¬ä½“ï¼ˆ%* å°±æ˜¯ Steam ä¼ æ¥çš„ %command%ï¼‰ã€‚
+pushd "%~dp0" || exit /b 1
+rem é¡¹ç›®è‡ª v0.2.2 èµ·æ›´å Rally-DualSenseï¼›è¿™é‡Œæ–°æ—§åéƒ½è®¤ï¼Œè£…è¿‡æ—§ç‰ˆçš„æœºå™¨ä¸ç”¨æ‰‹åŠ¨æ¢æ–‡ä»¶ã€‚
+set "EXE="
+if exist ".\dist\Rally-DualSense.exe" set "EXE=.\dist\Rally-DualSense.exe"
+if not defined EXE if exist ".\dist\WRC7-DualSense.exe" set "EXE=.\dist\WRC7-DualSense.exe"
+if not defined EXE if exist ".\Rally-DualSense.exe" set "EXE=.\Rally-DualSense.exe"
+if not defined EXE if exist ".\WRC7-DualSense.exe" set "EXE=.\WRC7-DualSense.exe"
+if defined EXE goto rundist
+start "" /min pythonw ".\run.py" --game wrc9 --exit-with-game
+goto play
+
+:rundist
+start "" /min "%EXE%" --game wrc9 --exit-with-game
+
+:play
+popd
 if "%~1"=="" (
-    echo Ã»ÊÕµ½ÓÎÏ·Â·¾¶¡£Steam Æô¶¯Ñ¡ÏîÒªĞ´³É: "E:\Apps\wrc7_dualsense\launch_wrc9.bat" %%command%%
+    echo æ²¡æ”¶åˆ°æ¸¸æˆè·¯å¾„ã€‚Steam å¯åŠ¨é€‰é¡¹è¦å†™æˆ: "<æœ¬ç›®å½•>\launch_wrc9.bat" %%command%%
     pause
     exit /b 1
 )
-rem Í¬²½Ö´ĞĞÓÎÏ·£ºÕâÒ»ĞĞ²»·µ»Ø£¬Ö±µ½ÓÎÏ·ÍË³ö£¬Steam ²ÅÄÜÕıÈ·ÅĞ¶Ï¡¸ÓÎÏ·ÔÚÔËĞĞ¡¹¡£
+rem åŒæ­¥æ‰§è¡Œæ¸¸æˆï¼šè¿™ä¸€è¡Œä¸è¿”å›ï¼Œç›´åˆ°æ¸¸æˆé€€å‡ºï¼ŒSteam æ‰èƒ½æ­£ç¡®åˆ¤æ–­ã€Œæ¸¸æˆåœ¨è¿è¡Œã€ã€‚
 %*
 exit /b %ERRORLEVEL%
