@@ -1,9 +1,15 @@
 @echo off
 chcp 65001 >nul
 setlocal DisableDelayedExpansion
-rem Steam Æô¶¯ÏîÓÃ£ºÏÈÒş²ØÆğ´¥¾õ³ÌĞò£¬ÔÙÍ¬²½ÅÜÓÎÏ·±¾Ìå£¨%* ¾ÍÊÇ Steam ´«À´µÄ %command%£©¡£
+rem ä»…ç”¨äº Steam å¯åŠ¨é€‰é¡¹ã€‚ç¼ºå°‘æ¸¸æˆå‘½ä»¤æ—¶ä¸è¦åœ¨åå°æ‰“å¼€è®¾å¤‡ã€‚
+if "%~1"=="" (
+    echo è¯·ä» Steam å¯åŠ¨æ¸¸æˆã€‚å¯åŠ¨é€‰é¡¹åº”å¡«å†™ "%~f0" %%command%%
+    echo æ‰‹åŠ¨è¿è¡Œè¯·åœ¨ç¨‹åºç›®å½•æ‰§è¡Œ .\start.bat --game dr2
+    pause
+    exit /b 1
+)
 pushd "%~dp0" || exit /b 1
-rem ÏîÄ¿×Ô v0.2.2 Æğ¸üÃû Rally-DualSense£»ÕâÀïĞÂ¾ÉÃû¶¼ÈÏ£¬×°¹ı¾É°æµÄ»úÆ÷²»ÓÃÊÖ¶¯»»ÎÄ¼ş¡£
+rem å…¼å®¹æ—§ç‰ˆå¯æ‰§è¡Œæ–‡ä»¶åã€‚
 set "EXE="
 if exist ".\dist\Rally-DualSense.exe" set "EXE=.\dist\Rally-DualSense.exe"
 if not defined EXE if exist ".\dist\WRC7-DualSense.exe" set "EXE=.\dist\WRC7-DualSense.exe"
@@ -19,11 +25,6 @@ goto play
 
 :play
 popd
-if "%~1"=="" (
-    echo Ã»ÊÕµ½ÓÎÏ·Â·¾¶¡£Steam Æô¶¯Ñ¡ÏîÒªĞ´³É: "<±¾Ä¿Â¼>\launch_dr2.bat" %%command%%
-    pause
-    exit /b 1
-)
-rem Í¬²½Ö´ĞĞÓÎÏ·£ºÕâÒ»ĞĞ²»·µ»Ø£¬Ö±µ½ÓÎÏ·ÍË³ö£¬Steam ²ÅÄÜÕıÈ·ÅĞ¶Ï¡¸ÓÎÏ·ÔÚÔËĞĞ¡¹¡£
+rem ç­‰å¾…æ¸¸æˆè¿”å›ï¼Œä»¥ä¾¿ Steam æ­£ç¡®æ˜¾ç¤ºè¿è¡ŒçŠ¶æ€ã€‚
 %*
 exit /b %ERRORLEVEL%

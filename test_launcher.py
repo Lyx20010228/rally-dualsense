@@ -328,3 +328,19 @@ class TestSelftestProbe(unittest.TestCase):
         text = buf.getvalue()
         self.assertIn("手柄库=", text, "不能再把库可用写成手柄可用")
         self.assertIn("设备探测：", text)
+
+
+class SteamEntryTests(unittest.TestCase):
+    def test_steam_launchers_check_command_before_starting_feedback(self):
+        for name, game in (("launch.bat", "wrc7"), ("launch_wrc9.bat", "wrc9"),
+                           ("launch_dr2.bat", "dr2")):
+            with self.subTest(name=name):
+                script = Path(__file__).with_name(name).read_text(encoding="utf-8")
+                guard = script.index('if "%~1"=="" (')
+                abort = script.index("exit /b 1", guard)
+                self.assertLess(abort, script.index('start "" /min'))
+                self.assertLess(abort, script.index("pushd "))
+                self.assertIn("%%command%%", script[guard:abort])
+                self.assertIn("--game " + game, script[guard:abort])
+                self.assertIn("\npopd\n", script)
+                self.assertTrue(script.endswith("\n%*\nexit /b %ERRORLEVEL%\n"))
