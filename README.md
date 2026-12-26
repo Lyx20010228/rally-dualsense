@@ -4,7 +4,7 @@
 
 左轮压上路肩，左手的颠簸感更明显。加速时车轮空转，R2 的阻力会减轻。刹车踩到车轮抱死，L2 会一松一紧。撞墙时，两侧握把会同时给出一记重震。
 
-**[下载 Windows 64 位便携包](https://github.com/Lyx20010228/rally-dualsense/releases/latest/download/Rally-DualSense-Impact-Win64.zip)** · [所有版本](https://github.com/Lyx20010228/rally-dualsense/releases) · [更新记录](https://github.com/Lyx20010228/rally-dualsense/blob/main/CHANGELOG.md)
+**[下载 Windows 64 位便携包（v0.2.7）](https://github.com/Lyx20010228/rally-dualsense/releases/latest/download/Rally-DualSense-Grip-Win64.zip)** · [所有版本](https://github.com/Lyx20010228/rally-dualsense/releases) · [更新记录](https://github.com/Lyx20010228/rally-dualsense/blob/main/CHANGELOG.md)
 
 适用于 Windows 10/11 和 Steam 版游戏。下载 ZIP 后解压即可，无需安装 Python。手柄要用 **USB 数据线** 连接，蓝牙下无法使用本项目的握把震动。
 
@@ -109,7 +109,7 @@ My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml
 
 **下载后找不到 BAT 文件？**
 
-请下载 Release 下的 `Rally-DualSense-Impact-Win64.zip`。单独的 EXE 也能用，在同一目录运行 `.\Rally-DualSense.exe --crash-demo` 即可测试。
+请下载 Release 下的 `Rally-DualSense-Grip-Win64.zip`。单独的 EXE 也能用，在同一目录运行 `.\Rally-DualSense.exe --crash-demo` 即可测试。
 
 <details>
 <summary>从源码运行、测试和打包</summary>
