@@ -46,6 +46,11 @@ LOCK_RATIO = 0.70              # 轮速 < 车速×0.70 → 抱死
 SLIP_RATIO = 1.35              # 轮速 > 车速×1.35 → 打滑
 MOTION_MIN_MS = 2.0            # 车速低于此值不做抱死判定（接近静止时比值无意义）
 SPIN_MIN_MS = 5.0              # 静止起步判打滑的绝对轮速门槛
+SPIN_WARNING_MS = 3.3
+ROLLING_MS = 4.0               # 2~4 m/s 逐步交给轮速比，停车时淡出抱死脉冲
+SLIP_WARNING_RATIO = 1.22
+LOCK_WARNING_RATIO = 0.85
+TRIGGER_TIMEOUT_S = 0.25
 
 
 # ------------------------------------------------------------------ 帧解析
@@ -106,26 +111,44 @@ def gear_dr2(gear_native):
     return gear_native - 1
 
 
-def wheel_states(speed_ms, wheels_ms):
-    """以车速为基准判定四轮状态。
+def wheel_limits(speed):
+    """低速用绝对轮速，正常行驶看轮速比。两端一阶导连续。"""
+    x = max(0.0, min(1.0, (speed - MOTION_MIN_MS) / (ROLLING_MS - MOTION_MIN_MS)))
+    weight = x*x*(3.0-2.0*x)
+    warning = SPIN_WARNING_MS + weight * (speed * SLIP_WARNING_RATIO - SPIN_WARNING_MS)
+    spin = SPIN_MIN_MS + weight * (speed * SLIP_RATIO - SPIN_MIN_MS)
+    return warning, spin, weight
 
-    wheels_ms: 已换算成 m/s 的四轮轮速，顺序 FL,FR,RL,RR
-    返回 (lock[4], slip[4])，均为 bool。
-    """
+
+def wheel_states(speed_ms, wheels_ms):
+    """两种来源都先转为 m/s，低速时逐渐收窄抱死判定区。"""
+    speed = max(0.0, speed_ms or 0.0)
+    _, spin, weight = wheel_limits(speed)
     lock = [False] * 4
     slip = [False] * 4
-    moving = speed_ms is not None and speed_ms >= MOTION_MIN_MS
     for i, w in enumerate(wheels_ms):
-        if w is None:
-            continue
-        if moving:
-            if w < speed_ms * LOCK_RATIO:
-                lock[i] = True
-            elif w > speed_ms * SLIP_RATIO:
-                slip[i] = True
-        elif w > SPIN_MIN_MS:      # 原地起步空转：车速≈0 但轮子已经在转
-            slip[i] = True
+        if w is not None and math.isfinite(w):
+            lock[i] = weight > 0 and w < speed * LOCK_RATIO * weight
+            slip[i] = w > spin
     return lock, slip
+
+
+def grip_targets(sig):
+    """输出未滤波的打滑量、抱死量与刹车脉冲深度。握把与扳机共用一套门槛。"""
+    wheels = sig.get("wheel_speed") or ()
+    if not sig.get("wheel_valid", True) or any(
+            w is None or not math.isfinite(w) for w in wheels):
+        return None
+    if not wheels:
+        return 0.0, 0.0, 1.0   # 兼容只提供硬标记的遥测
+    speed = max(0.0, sig.get("speed_kmh", 0.0) / 3.6)
+    warning, spin, weight = wheel_limits(speed)
+    slip = (max(wheels)*WHEEL_RADIUS_M - warning) / (spin - warning)
+    lock = 0.0
+    if weight > 0:
+        ratio = min(wheels)*WHEEL_RADIUS_M / (speed * weight)
+        lock = (LOCK_WARNING_RATIO - ratio) / (LOCK_WARNING_RATIO - LOCK_RATIO)
+    return max(0.0, min(1.0, slip)), max(0.0, min(1.0, lock)), weight
 
 
 def to_signals(frame, pedal=0, brake=None, g_lon_flip=True):
@@ -153,7 +176,8 @@ def to_signals(frame, pedal=0, brake=None, g_lon_flip=True):
     speed_h = math.sqrt(vx * vx + vy * vy + vz * vz)
 
     wheels_ms = [frame.wheel_raw[i] * WHEEL_RADIUS_M for i in WHEEL_ORDER]
-    lock, slip = wheel_states(speed_ms, wheels_ms)
+    reliable = all(map(math.isfinite, wheels_ms))
+    lock, slip = wheel_states(speed_ms, wheels_ms if reliable else ())
 
     return {
         "gear": gear_dr2(frame.gear_native),
@@ -181,7 +205,14 @@ def to_signals(frame, pedal=0, brake=None, g_lon_flip=True):
         "wheel_speed": [frame.wheel_raw[i] for i in WHEEL_ORDER],
         "lock": lock,
         "slip": slip,
-        "wheel_valid": True,
+        "wheel_valid": reliable,
+        "wheel_status": "ready" if reliable else "invalid",
+        "session": 0,
+        "susp_delta": None,
+        "contact_delta": None,
+        "contact_rate": None,
+        "susp_ready": all(x > 1e-6 for x in frame.susp_travel),
+        "susp_velocity": None,
         "lock_any": any(lock),
         "slip_any": any(slip),
         "version_ok": frame.version == SUPPORTED_VERSION,
@@ -225,11 +256,8 @@ class ShiftDetector(object):
 
 # ------------------------------------------------------------------ 手感层胶水
 
-SLIP_WARNING_RATIO = 1.22
-LOCK_WARNING_RATIO = 0.85
 GRIP_HOLD_LEVEL = 0.8  # 进入脉冲后退回预警区的八成才退出，避免门槛抖动重启节拍
 GRIP_RECOVERY_S = 0.045
-TRIGGER_TIMEOUT_S = 0.25
 
 
 def _grip_level(previous, target, decay):
@@ -259,6 +287,8 @@ class TelemetryState(object):
 
     def _reset(self):
         self._last_t = None
+        self.session = None
+        self.shifted = False
         self.shift_until = 0.0
         self.rev_until = 0.0
         self.detector = ShiftDetector()
@@ -270,31 +300,26 @@ class TelemetryState(object):
         self.slip = self.lock = False
         self.slip_since = self.lock_since = None
         self.slip_level = self.lock_level = 0.0
+        self.lock_weight = 0.0
 
     def _update_grip(self, sig, now, dt):
-        wheels = sig.get("wheel_speed") or ()
-        if not sig.get("wheel_valid", True) or any(
-                w is None or not math.isfinite(w) for w in wheels):
+        targets = grip_targets(sig)
+        if targets is None:
             self._clear_grip()
             return
-
-        # 两种游戏均提供角速度。最快轮判断空转，最慢轮判断趋近抱死。
-        slip = lock = 0.0
-        speed = sig.get("speed_kmh", 0.0) / 3.6
-        if wheels and speed >= MOTION_MIN_MS:
-            scale = WHEEL_RADIUS_M / speed
-            slip = (max(wheels) * scale - SLIP_WARNING_RATIO) / (SLIP_RATIO - SLIP_WARNING_RATIO)
-            lock = (LOCK_WARNING_RATIO - min(wheels) * scale) / (LOCK_WARNING_RATIO - LOCK_RATIO)
-        # 进入由适配器确认，退出用未平滑的实时值。低速空转和仅有标记的旧信号仍可用。
+        slip, lock, self.lock_weight = targets
+        # 进脉冲时用逐轮硬标记，退出时用连续值保持迟滞。
         self.slip = bool(sig.get("slip_any")) or (self.slip and slip >= GRIP_HOLD_LEVEL)
-        self.lock = bool(sig.get("lock_any")) or (self.lock and lock >= GRIP_HOLD_LEVEL)
+        self.lock = self.lock_weight > 0.05 and (
+            bool(sig.get("lock_any")) or (self.lock and lock >= GRIP_HOLD_LEVEL))
         if not self.slip or self.slip_since is None:
             self.slip_since = now if self.slip else None
         if not self.lock or self.lock_since is None:
             self.lock_since = now if self.lock else None
         decay = math.exp(-dt / GRIP_RECOVERY_S)
         self.slip_level = _grip_level(self.slip_level, 1.0 if self.slip else slip, decay)
-        self.lock_level = _grip_level(self.lock_level, 1.0 if self.lock else lock, decay)
+        self.lock_level = _grip_level(
+            self.lock_level, self.lock_weight * (1.0 if self.lock else lock), decay)
 
     def update(self, sig, now):
         """喂一帧信号，返回与 Engine.update() 同形状的 (pedal, rpm, rpm_ratio)。"""
@@ -302,13 +327,16 @@ class TelemetryState(object):
             self._reset()
             return 0, 0, 0.0
         dt = 0.0 if self._last_t is None else now - self._last_t
-        if dt < 0.0 or dt >= TRIGGER_TIMEOUT_S:
+        session = sig.get("session", 0)
+        if dt < 0.0 or dt >= TRIGGER_TIMEOUT_S or session != self.session:
             self._reset()
             dt = 0.0
+        self.session = session
         self._last_t = now
         self.brake_valid = bool(sig.get("brake_valid", False))
         self._update_grip(sig, now, dt)
-        if self.detector.update(sig["gear"], now):
+        self.shifted = self.detector.update(sig["gear"], now)
+        if self.shifted:
             self.shift_until = now + self.shift_ms / 1000.0
             self.shift_count += 1
             self.last_shift_gear = sig["gear"]

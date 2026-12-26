@@ -57,10 +57,13 @@ class TestDR2Telemetry(unittest.TestCase):
         return frame
 
     def test_wheel_validity(self):
-        for speed, fake, valid in ((15, False, True), (15, True, False), (0, False, False)):
-            frame = self.frame(0, dict.fromkeys(range(25, 29), speed))
-            frame.wheel_fake = fake
-            self.assertIs(dr2.to_signals(frame)["wheel_valid"], valid)
+        state = dr2.TelemetryState()
+        for i in range(dr2.WHEEL_WARMUP):
+            f = state.update(self.frame(i, {25: 15, 26: 14, 27: 15, 28: 14}))
+            self.assertIs(dr2.to_signals(f)["wheel_valid"], i+1 >= dr2.WHEEL_WARMUP)
+        for i, speed in enumerate((0, 15), dr2.WHEEL_WARMUP):
+            f = state.update(self.frame(i, dict.fromkeys(range(25, 29), speed)))
+            self.assertIs(dr2.to_signals(f)["wheel_valid"], speed > 0)
 
     def test_frame_layout_and_units(self):
         """按字段索引解析，负悬挂偏移和原生轮序均保留。"""
@@ -105,10 +108,10 @@ class TestDR2Telemetry(unittest.TestCase):
         self.assertEqual(sig["rpm_scale"], 10.0)
         self.assertEqual(sig["rpm_idle"], 0.0)
         self.assertAlmostEqual(sig["speed_kmh"], 75.49344, places=4)
-        self.assertAlmostEqual(sig["g_lat"], 0.820856 / dr2.G, places=6)
-        self.assertAlmostEqual(sig["g_lon"], -0.25464 / dr2.G, places=6)
+        self.assertAlmostEqual(sig["g_lat"], 0.820856, places=6)
+        self.assertAlmostEqual(sig["g_lon"], -0.25464, places=6)
         self.assertAlmostEqual(dr2.to_signals(f, g_lon_flip=False)["g_lon"],
-                               0.25464 / dr2.G, places=6)
+                               0.25464, places=6)
         self.assertEqual(sig["g_vert"], 0.0)
         self.assertIs(sig["version_ok"], True)
         self.assertEqual((sig["seq"], sig["ts"]), (601, self.rows[600][0]))
@@ -147,7 +150,9 @@ class TestDR2Telemetry(unittest.TestCase):
             (2, (0, 1, 5, 6), True, (), (3,)),
         )
         state = dr2.TelemetryState()
-        for index, (speed, wheels, valid, lock, slip) in enumerate(cases):
+        for i in range(dr2.WHEEL_WARMUP):
+            state.update(self.frame(i, {25: 10, 26: 11, 27: 10, 28: 12}))
+        for index, (speed, wheels, valid, lock, slip) in enumerate(cases, dr2.WHEEL_WARMUP):
             with self.subTest(speed=speed, wheels=wheels):
                 changes = {7: speed, **{25 + i: w for i, w in enumerate(wheels)}}
                 f = state.update(self.frame(index, changes))
@@ -166,7 +171,8 @@ class TestDR2Telemetry(unittest.TestCase):
         rows = load_capture("dr2_capture.csv")
         state = dr2.TelemetryState()
         expected = {3182: (39.899, [False] * 4, [True, True, False, False]),
-                    3184: (39.923, [False, False, True, False], [True, False, False, False])}
+                    # 低速收车 2.17 m/s，最快轮 4.04 m/s，不再因越过 2 m/s 突然抓放。
+                    3184: (39.923, [False] * 4, [False] * 4)}
         for i in range(3182 - 400, 3185):
             ts, values = rows[i]
             f = state.update(dr2.parse(struct.pack("<66f", *values), seq=i + 1, ts=ts))
@@ -180,23 +186,28 @@ class TestDR2Telemetry(unittest.TestCase):
                     self.assertEqual(s["lock"], lock)
                     self.assertEqual(s["slip"], slip)
 
-    def test_vehicle_gate_window_and_latch(self):
-        """预热不拦、恰好 20% 不拦、旧帧退出窗口、判假后不恢复。"""
+    def test_vehicle_gate_recovers_only_when_reliable(self):
+        """400 个有效样本中，同速 >20% 时禁用，低于 10% 才能恢复。"""
         state = dr2.TelemetryState()
         same = {7: 10, 25: 15, 26: 15, 27: 15, 28: 15}
         varied = {7: 10, 25: 15, 26: 10, 27: 10, 28: 10}
-        for i in range(882):
-            changes = same if i < 20 or 400 <= i < 480 or i == 481 else varied
-            f = state.update(self.frame(i, changes))
-            self.assertIs(f.wheel_fake, i >= 481, f"第 {i + 1} 帧")
-            self.assertIs(dr2.to_signals(f)["slip_any"], i < 481)
+        for i in range(900):
+            f = state.update(self.frame(i, same if 400 <= i <= 480 else varied))
+            blocked = 480 <= i < 841
+            self.assertIs(f.wheel_fake, blocked, f"第 {i + 1} 帧")
+            self.assertIs(dr2.to_signals(f)["slip_any"], i+1 >= dr2.WHEEL_WARMUP and not blocked)
 
-    def test_vehicle_gate_does_not_block_first_99_frames(self):
+    def test_stationary_packets_cannot_poison_gate(self):
         state = dr2.TelemetryState()
-        for i in range(100):
-            f = state.update(self.frame(i, {7: 10, **dict.fromkeys(range(25, 29), 15)}))
-            self.assertIs(f.wheel_fake, i == 99)
-            self.assertIs(dr2.to_signals(f)["slip_any"], i < 99)
+        for i in range(107):
+            state.update(self.frame(i, dict.fromkeys(range(25, 29), 0)))
+        f = state.update(self.frame(107, dict.fromkeys(range(25, 29), 15)))
+        self.assertFalse(f.wheel_fake)
+        self.assertEqual(f.wheel_status, "checking")
+        self.assertFalse(dr2.to_signals(f)["slip_any"])
+        for i in range(108, 108 + dr2.WHEEL_WARMUP):
+            f = state.update(self.frame(i, {7: 10, 25: 15, 26: 11, 27: 10, 28: 9}))
+        self.assertTrue(dr2.to_signals(f)["slip_any"])
 
     def test_position_calibration_warmup_and_eviction(self):
         """逐轮标定；第 30 帧生效，第 241 帧淘汰第 1 帧。"""
@@ -326,7 +337,7 @@ class TestDR2Telemetry(unittest.TestCase):
             peak_speed = max(peak_speed, s["speed_kmh"])
             if f.crash:
                 crashes.append(i)
-        self.assertEqual(first_fake, 108)
+        self.assertEqual(first_fake, 107 + dr2.WHEEL_WARMUP)
         self.assertAlmostEqual(peak_speed, 96.49332, places=3)
         # 4157 是原来的重度撞击；1291 是 CRASH_DV 从 150 降到 60 之后
         # 才救回来的中等撞击（悬挂速度 756 已过硬门槛）。

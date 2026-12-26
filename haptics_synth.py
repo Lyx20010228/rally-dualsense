@@ -12,7 +12,8 @@ wheel_speed[4] / slip / lock / gear / pedal / speed_kmh）。60 Hz 遥测，
 六个声音层：
     引擎  ：f0 = rpm/60 × (缸数/2)，4 缸四冲程 3000 rpm → 100 Hz。叠加谐波。
     路面  ：白噪 → 150 Hz 低通，幅度由悬挂行程变化率驱动。糙路才响。
-    打滑  ：摩擦噪声，幅度由「轮速 − 车速」超出量驱动。
+    打滑  ：与扳机共享轮速可信度和过渡区，叠加摩擦声。
+    落地  ：四轮同步大行程或垂直冲击，双侧低频回弹。
     冲击  ：悬挂变化率越过门槛 → 分侧的短脉冲。
     撞击  ：横纵 G、速度骤降或剧烈悬挂冲程 → 短起音和低频主体。
     换挡  ：挡位跳变 → 短促咔哒。
@@ -70,7 +71,11 @@ SUSP_ACT_IMPACT = 3.0    # 悬挂变化率（1/秒）超过此值算一次冲击
 IMPACT_REFRACTORY = 0.12  # 冲击不应期（秒）：一回冲击只算一次，否则变成持续振动
 CONTACT_RELEASE_RATIO = 0.80  # 退到门槛的八成以下，才把下一次越线视为新事件
 IMPACT_RATE_SPAN = 9.0       # 常见悬挂速率约 6~15/s，普通颠簸只占部分行程
-SLIP_EXCESS_MS = 2.5     # 轮速超车速多少 m/s 算打滑
+MIN_DERIVATIVE_DT = 1/120  # 避免线程调度抖动将普通减速或路肩放大为撞墙
+LANDING_REFRACTORY = 0.28
+LANDING_RATE = 10.0
+LANDING_QUIET_S = 0.075
+SCRAPE_HOLD_S = 0.12
 
 # 撞击（撞墙/撞树）：横向或纵向大 G、或速度骤降，任一命中即算一次撞击
 CRASH_G_LAT = 2.0        # 横向加速度（g）：WRC 过弯极限约 1.5 g，留余量
@@ -109,7 +114,7 @@ CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越�
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "2026-12-27-grip"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "v0.3.0"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 def engine_frequency(f0):
@@ -121,7 +126,6 @@ def engine_frequency(f0):
     return f0
 
 
-WHEEL_RADIUS_M = getattr(wt, "WHEEL_RADIUS_M", 0.32)
 
 
 # ------------------------------------------------------------------ 基础件
@@ -260,7 +264,7 @@ class HapticSynth(object):
     def __init__(self, fs=FS_GEN, cylinders=CYLINDERS, seed=20261202,
                  cutoff_engine=300.0, cutoff_road=110.0, cutoff_slip=170.0,
                  gain=1.0, limit=MASTER_LIMIT, smoothing=0.02, peak_sink=_write_peak,
-                 crash_mode="strong"):
+                 crash_mode="strong", event_sink=None):
         if crash_mode not in CRASH_MODES:
             raise ValueError("未知碰撞模式")
         self.crash_mode = crash_mode
@@ -272,6 +276,20 @@ class HapticSynth(object):
         self.crash_strength = 0.0
         self.crash_rise = 1.0 - math.exp(-1.0 / (CRASH_RISE_S * fs))
         self.peak_sink = peak_sink
+        self.event_sink = event_sink
+        self.session = None
+        self.last_event = None
+        self.n_landings = self.n_scrapes = 0
+        self.last_landing_t = -math.inf
+        self.landing_age = 0
+        self.landing_level = 0.0
+        self._quiet_s = 0.0
+        self._roughness = [0.0, 0.0]
+        self._bump_limit = SUSP_ACT_IMPACT
+        self._scrape_side = None
+        self._scrape_until = -math.inf
+        self.t_scrape = [0.0, 0.0]
+        self.e_scrape = [0.0, 0.0]
         # smoothing 是 3 kHz 上逐样本一阶系数：0.02 ≈ 16 ms 时间常数，
         # 正好跟一帧 60 Hz 遥测对齐；给太大会有台阶声，给太慢手感会拖。
         self.fs = fs
@@ -281,6 +299,8 @@ class HapticSynth(object):
         self.coeff = smoothing
 
         self.noise = Noise(seed)
+        self.road_noise = [Noise(seed ^ 0x5142), Noise(seed ^ 0x23D7)]
+        self.lp_scrape = TwoPole(fs, 185.0)
         # 全部换成两级级联（12 dB/oct）：一阶在 3 kHz 下漏出的近奈奎斯特能量，
         # 会被 ×16 插值敷衍成可听的沙沙声，这是「滋啦」的主因。
         self.lp_engine = TwoPole(fs, cutoff_engine)
@@ -376,6 +396,74 @@ class HapticSynth(object):
         if kind == "dv":
             self._dv_log_window[mode] = (second, count + 1)
 
+    def _event(self, now, kind, source, strength, sides=(1.0, 1.0)):
+        direction = "center" if sides[0] == sides[1] else ("left" if sides[0] > sides[1] else "right")
+        self.last_event = (kind, source, round(strength, 4), direction)
+        if self.event_sink is not None:
+            self.event_sink(now, *self.last_event)
+
+    def _reset_motion(self):
+        self.speed_prev = self.susp_prev = None
+        self.dv_hist.clear()
+        self.t_road = [0.0, 0.0]
+        self._roughness = [0.0, 0.0]
+        self._quiet_s = 0.0
+        self.t_scrape = [0.0, 0.0]
+        self._scrape_side = None
+        self._scrape_until = self.last_landing_t = -math.inf
+        self.last_crash_t = self.last_impact_t = -math.inf
+        self.shifter = wt.ShiftDetector()
+        self.shift_left = 0
+        self.landing_level = self.t_crash = self.t_impact = 0.0
+        for gate in (self.bump_gate, self.lat_gate, self.lon_gate, self.susp_gate, self.dv_gate):
+            gate.armed = True
+            gate.onset = -math.inf
+
+    def _suspension(self, sig, speed, dt):
+        """路面与判撞共享位移，分别保留纹理和抗小量程抖动的尺度。"""
+        susp = sig.get("susp") or [0.0] * 4
+        prev, self.susp_prev = self.susp_prev, list(susp)
+        # 用本次冲击到达前的路面活动做基准，避免冲击本身抬高门槛。
+        follow = 1.0 - math.exp(-dt / 0.12)
+        self._bump_limit = max(SUSP_ACT_IMPACT, 1.7 * max(self._roughness) * (1.0-follow))
+        if prev is None:
+            return [0.0] * 4, [0.0, 0.0]
+        delta = sig.get("susp_delta")
+        if delta is None:
+            delta = [v-p for v, p in zip(susp, prev)]
+        contact = sig.get("contact_delta") or delta
+        rates = [v/dt for v in contact]
+        activity = [0.0, 0.0]
+        for side in (0, 1):
+            activity[side] = (abs(rates[side]) + abs(rates[side+2])) / 2
+            motion = (abs(delta[side]) + abs(delta[side+2])) / (2*dt)
+            # 慢包络保留细碎连续感，单次尖峰留给冲击层。静止时不合成路面。
+            self._roughness[side] += (min(8.0, motion) - self._roughness[side]) * follow
+            level = 0.78 * motion + 0.22 * self._roughness[side]
+            x = level * 0.55 / 1.6
+            texture = 0.45 + 0.55 * level / (level + 1.5)
+            self.t_road[side] = (1.6 * x / math.hypot(1.0, x) * texture
+                                 * min(1.0, speed / 12.0))
+        return rates, activity
+
+    def _scrape(self, now, speed, act, g_lat, g_lon):
+        """仅在高横向负载和明显单侧悬挂活动同时出现时产生摩擦。"""
+        self.t_scrape = [0.0, 0.0]
+        if speed < 4.0 or g_lat < 1.65 or g_lat <= g_lon:
+            self._scrape_side = None
+            self._scrape_until = -math.inf
+            return
+        side = 0 if act[0] > act[1] else 1
+        if act[side] > max(2.0, 2.5 * act[1-side]):
+            if self._scrape_side != side or now > self._scrape_until:
+                self.n_scrapes += 1
+                self._event(now, "scrape", "lateral", min(1.0, g_lat / 3.0), act)
+            self._scrape_side = side
+            self._scrape_until = now + SCRAPE_HOLD_S
+        if now < self._scrape_until:
+            level = min(1.0, (g_lat - 1.5) / 1.2) * min(1.0, speed / 12.0)
+            self.t_scrape[self._scrape_side] = level
+
     # ---------------- 遥测输入
 
     def update(self, sig, now=None, *, shifted=None):
@@ -386,23 +474,24 @@ class HapticSynth(object):
         dt = None if self._last_valid_t is None else now - self._last_valid_t
         if sig is None:
             self.t_engine = self.t_slip = 0.0
+            self.t_scrape = [0.0, 0.0]
             self.t_road = [0.0, 0.0]
             if dt is not None and dt >= GAP_RESET_S:
                 self._skip_crash = True
             return
 
-        reset = self._skip_crash or (dt is not None and not 0 < dt < GAP_RESET_S)
+        session = sig.get("session", 0)
+        reset = (self._skip_crash or (self.session is not None and self.session != session)
+                 or (dt is not None and not 0 < dt < GAP_RESET_S))
         if reset:
-            self.speed_prev = self.susp_prev = None
-            self.dv_hist.clear()
-            self.t_road = [0.0, 0.0]
-            for gate in (self.bump_gate, self.lat_gate, self.lon_gate, self.susp_gate, self.dv_gate):
-                gate.armed = True
-                gate.onset = -math.inf
-            if dt <= 0:
-                self.last_crash_t = self.last_impact_t = -1e9
+            self._reset_motion()
+        elif dt is not None and dt >= wt.TRIGGER_TIMEOUT_S:
+            self.shifter = wt.ShiftDetector()
+            self.shift_left = 0
+        self.session = session
         self._skip_crash = False
         self._last_valid_t = now
+        dt = max(MIN_DERIVATIVE_DT, dt or MIN_DERIVATIVE_DT)
 
         rpm = float(sig.get("rpm") or 0.0)
         ratio = float(sig.get("rpm_ratio") or 0.0)
@@ -413,31 +502,12 @@ class HapticSynth(object):
         load = 0.25 + 0.75 * min(1.0, ratio)
         self.t_engine = min(1.0, (0.35 + 0.65 * pedal) * load)
 
-        # 路面：四轮悬挂行程变化率 → 左右两侧各自活跃度
-        susp = sig.get("susp") or [0.0, 0.0, 0.0, 0.0]
         speed = max(0.0, float(sig.get("speed_kmh") or 0.0)) / 3.6
-        act = [0.0, 0.0]
-        if self.susp_prev is not None:
-            # susp 顺序 FL,FR,RL,RR（wrc_telemetry.WHEEL_ORDER）
-            d = [abs(susp[i] - self.susp_prev[i]) / dt for i in range(4)]
-            act[0] = (d[0] + d[2]) / 2.0      # 左侧 FL+RL
-            act[1] = (d[1] + d[3]) / 2.0      # 右侧 FR+RR
-            speed_gate = min(1.0, speed / 12.0)   # 静止时不该有路面震
-            for i in (0, 1):
-                # 小幅行程保留原斜率，重颠簸平滑逼近上限。
-                x = act[i] * 0.55 / 1.6
-                self.t_road[i] = 1.6 * x / math.hypot(1.0, x) * speed_gate
-        self.susp_prev = list(susp)
-
-        # 打滑：轮速 − 车速 的超出量
-        excess = 0.0
-        if sig.get("wheel_valid", True):
-            for w in sig.get("wheel_speed") or ():
-                excess = max(excess, w * WHEEL_RADIUS_M - speed)
-        self.t_slip = 0.0 if excess <= SLIP_EXCESS_MS else min(1.0, (excess - SLIP_EXCESS_MS) / 6.0)
-
+        rates, act = self._suspension(sig, speed, dt)
+        grip = wt.grip_targets(sig)
+        self.t_slip = 0.0 if grip is None else sig.get("slip_level", grip[0])
         if not reset:
-            self._update_contact(sig, speed, act, now, dt)
+            self._update_contact(sig, speed, act, rates, now, dt)
         self.speed_prev = speed
 
         # 实时模式消费已确认的换挡，离线回放使用相同的去抖规则。
@@ -450,7 +520,7 @@ class HapticSynth(object):
 
         self.g_lon = float(sig.get("g_lon") or 0.0)
 
-    def _update_contact(self, sig, speed, act, now, dt):
+    def _update_contact(self, sig, speed, act, rates, now, dt):
         """每次接触立即起振，同一碰撞的后续遥测只允许增强。"""
         g_lat = abs(float(sig.get("g_lat") or 0.0))
         g_lon = abs(float(sig.get("g_lon") or 0.0))
@@ -463,40 +533,88 @@ class HapticSynth(object):
             self.peak_dv = max(self.peak_dv, dv)
             if dv >= CRASH_DV_MIN * 0.5:
                 self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed, now)
-            if dv >= CRASH_DV_HARD or dv >= CRASH_DV_RATIO * self.dv_avg():
+            velocity = sig.get("susp_velocity")
+            supported = (velocity and dv >= CRASH_DV_MIN and
+                         max(map(abs, velocity)) > 500.0)
+            if supported or dv >= CRASH_DV_HARD or dv >= CRASH_DV_RATIO * self.dv_avg():
                 dv_score = dv / CRASH_DV_MIN
             self.dv_hist.append(dv)
             if len(self.dv_hist) > 6:
                 self.dv_hist.pop(0)
 
-        # 各通道必须逐帧推进，持续横向挤压不应挡住一次新的速度骤降。
+        self._scrape(now, speed, act, g_lat, g_lon)
+        # 三轮以上同向大行程，且前段卸载或有垂向冲击。横向挤压、急减速优先判撞。
+        coherent = max(sum(v > 5.0 for v in rates), sum(v < -5.0 for v in rates)) >= 3
+        vertical = abs(float(sig.get("g_vert") or 0.0))
+        landing = (speed > 5.0 and dv < CRASH_DV_MIN and g_lat < CRASH_G_LAT
+                   and g_lon < CRASH_G_LON and min(act) >= 3.0 and coherent
+                   and ((vertical >= 2.0 and susp_peak >= 6.0)
+                        or (self._quiet_s >= LANDING_QUIET_S and susp_peak >= LANDING_RATE)))
+        # 校准中的中性值、重复运动包和遥测缺口不代表车辆腾空。
+        raw_speed = sig.get("susp_velocity")
+        quiet = (sig.get("susp_ready", True) and speed > 5.0 and susp_peak < 0.6
+                 and dt < 0.05 and (not raw_speed or max(map(abs, raw_speed)) < 80.0))
+        self._quiet_s = self._quiet_s + dt if quiet else 0.0
+        if landing and now - self.last_landing_t >= LANDING_REFRACTORY:
+            self.last_landing_t = self.last_impact_t = now
+            self.n_landings += 1
+            self.landing_age = 0
+            self.landing_level = susp_peak / math.hypot(9.0, susp_peak)
+            self.t_impact = 0.0
+            self._event(now, "landing", "vertical" if vertical >= 2.0 else "suspension",
+                        self.landing_level)
+
+        # 落地回弹不应被当成第二次撞墙；同时有真实速度或 G 峰值时仍交给碰撞层。
         age = now - self.last_crash_t
         since = self.last_crash_t if age <= CRASH_MERGE_S else now
-        bump = self.bump_gate.sample(susp_peak / SUSP_ACT_IMPACT, now, now)
-        susp_score = self.susp_gate.sample(susp_peak / CRASH_SUSP_RATE, now, since)
-        score = max(susp_score, self.lat_gate.sample(g_lat / CRASH_G_LAT, now, since),
-                    self.lon_gate.sample(g_lon / CRASH_G_LON, now, since),
-                    self.dv_gate.sample(dv_score, now, since))
-        new_hit = score >= 1.0 and age >= CRASH_REFRACTORY
+        bounce = now - self.last_landing_t < 0.14
+        bump = self.bump_gate.sample(susp_peak / self._bump_limit, now, now)
+        corroborated = susp_peak
+        limit = sig.get("contact_rate")
+        if limit:
+            corroborated = max((min(abs(rates[i]), limit[i]) + min(abs(rates[i+2]), limit[i+2])) / 2
+                               for i in (0, 1))
+        scores = {
+            "suspension": self.susp_gate.sample(0.0 if bounce else corroborated / CRASH_SUSP_RATE, now, since),
+            "lateral": self.lat_gate.sample(g_lat / CRASH_G_LAT, now, since),
+            "longitudinal": self.lon_gate.sample(g_lon / CRASH_G_LON, now, since),
+            "speed": self.dv_gate.sample(dv_score, now, since),
+        }
+        source = max(scores, key=scores.get)
+        score = scores[source]
+        # 轻擦后突然撞墙，即使已过合并窗口，也不能被上一记轻撞的冷却吞掉。
+        hard_followup = (age > CRASH_MERGE_S and self.crash_strength < 0.6
+                         and scores["speed"] >= CRASH_DV_HARD / CRASH_DV_MIN)
+        new_hit = score >= 1.0 and (age >= CRASH_REFRACTORY or hard_followup)
         if new_hit or (age <= CRASH_MERGE_S and score >= 1.0):
             compression = 1.0 - math.exp(-CRASH_STRENGTH_K * (score - 1.0))
             strength = CRASH_STRENGTH_MIN + (1.0 - CRASH_STRENGTH_MIN) * compression
             if new_hit:
-                kind = "SUSP" if score == susp_score else "CRASH"
+                kind = "SUSP" if source == "suspension" else "CRASH"
                 self._log_peak(kind, dv, g_lat, g_lon, susp_peak, speed, now)
                 self.last_crash_t = now
                 self.n_crashes += 1
             if new_hit or strength > self.crash_strength:
                 self._set_collision(strength, act, new_hit)
+                self._event(now, "crash" if new_hit else "peak", source, strength,
+                            (self.crash_left, self.crash_right))
+        elif score >= 1.0:
+            self._event(now, "cooldown", source, score)
 
         # 同帧只发一个 55 Hz 脉冲。越过普通门槛的冲击按悬挂速率渐强。
-        if (new_hit or bump) and now - self.last_impact_t >= IMPACT_REFRACTORY:
+        if raw_speed and speed < 0.5:
+            bump = False
+        if (new_hit or (bump and not bounce)) and now - self.last_impact_t >= IMPACT_REFRACTORY:
             if new_hit:
                 self.t_impact = self.crash_strength
                 self.impact_left, self.impact_right = self.crash_left, self.crash_right
             else:
                 self.t_impact = susp_peak / math.hypot(IMPACT_RATE_SPAN, susp_peak)
+                if raw_speed:
+                    self.t_impact *= min(1.0, speed / 5.0)
                 self.impact_left, self.impact_right = contact_balance(act, 0.65)
+                self._event(now, "bump", "suspension", self.t_impact,
+                            (self.impact_left, self.impact_right))
             self.last_impact_t = now
             self.n_impacts += 1
 
@@ -551,6 +669,8 @@ class HapticSynth(object):
             self.e_road[0] = smooth(self.e_road[0], self.t_road[0], c)
             self.e_road[1] = smooth(self.e_road[1], self.t_road[1], c)
             self.e_slip = smooth(self.e_slip, self.t_slip, c * 1.6)
+            self.e_scrape[0] = smooth(self.e_scrape[0], self.t_scrape[0], c)
+            self.e_scrape[1] = smooth(self.e_scrape[1], self.t_scrape[1], c)
             self.f0 = smooth(self.f0, self.f0_target, c * 0.5)
 
             # --- 引擎：基频 + 谐波
@@ -566,10 +686,28 @@ class HapticSynth(object):
                     self.phase -= 1.0
             eng = self.lp_engine.process(eng)
 
-            # --- 路面：白噪过低通，左右各自包络
+            # 车身传递的共同成分加两侧独立纹理，避免左右恒为同一噪声的反相。
             nz = self.noise.next()
-            road_l = self.lp_road[0].process(nz) * self.e_road[0] * 3.0
-            road_r = self.lp_road[1].process(-nz) * self.e_road[1] * 3.0
+            nl = self.road_noise[0].next()
+            nr = self.road_noise[1].next()
+            road_l = self.lp_road[0].process(0.60*nz + 0.80*nl) * self.e_road[0] * 3.0
+            road_r = self.lp_road[1].process(0.60*nz + 0.80*nr) * self.e_road[1] * 3.0
+            scrape = self.lp_scrape.process(nl - nr) * 1.25
+            road_l += scrape * self.e_scrape[0]
+            road_r += scrape * self.e_scrape[1]
+
+            # 落地先压缩、再回弹，与撞墙的高频起音分开。结束时收至零幅。
+            landing = 0.0
+            if self.landing_level:
+                t = self.landing_age * dt
+                body = math.sin(math.tau * 54.0 * t) * math.exp(-t / 0.052)
+                back = max(0.0, t - 0.064)
+                rebound = math.sin(math.tau * 46.0 * back) * math.exp(-back / 0.052)
+                fade = max(0.0, min(1.0, (0.25 - t) / 0.040))
+                landing = self.landing_level * (body + 0.57*rebound) * fade
+                self.landing_age += 1
+                if t >= 0.25:
+                    self.landing_level = 0.0
 
             # --- 打滑：更亮的摩擦噪声 + 25 Hz 颤动
             sl = self.lp_slip.process(nz * 0.7) * self.e_slip * 2.2
@@ -660,7 +798,7 @@ class HapticSynth(object):
             if shift_duck < 0.2:
                 shift_duck = 0.2
             duck = crash_duck * shift_duck
-            base = ((W_ENGINE * eng + W_SLIP * sl * trem) * duck
+            base = ((W_ENGINE * eng + W_SLIP * sl * trem + 1.25 * landing) * duck
                     + W_SHIFT * shf * crash_duck)
             # 仅反转右侧碰撞层，保留引擎、换挡、路面和打滑的原始相位。
             left = (base + self.crash_left * W_CRASH * crs
@@ -920,16 +1058,9 @@ def selftest():
     return 0
 
 
-def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_mode="strong"):
-    """真机：遥测 → 合成 → 写 DualSense 3/4 声道。需要 soundcard。
-
-    telemetry 传 dr2_telemetry 时改走原生 UDP 源；缺省仍读 WRC 共享内存，
-    行为与改造前完全一致。换挡检测与踏板仍复用 wrc_telemetry 的通用实现
-    （两者只依赖 gear 值与手柄状态，与遥测数据源无关）。
-
-    frame_source 用于 UDP 源：端口只能被一个 socket 绑定，主循环独占 reader，
-    本函数从共享帧槽取最新帧，不要再开第二个 UdpReader。
-    """
+def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_mode="strong",
+               endpoint=None):
+    """程序入口共用主线程的遥测和事件。独立运行时才自行打开遥测源。"""
     try:
         import numpy  # noqa: F401
         import soundcard
@@ -939,30 +1070,28 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_m
         return 2
 
     import haptics_audio as ha
-    spk = ha.find_haptic_endpoint(soundcard)
+    spk = endpoint if endpoint is not None else ha.find_haptic_endpoint(soundcard)
     if spk is None:
         print("没找到 4 声道端点（DualSense 未接 / 未走 USB）。先 python haptics_audio.py --list")
         return 3
     print("输出端点：%s（%s 声道）" % (spk.name, spk.channels))
 
     tm = telemetry or wt
-    # UDP 端口只能被一个 socket 绑定，主循环会把自己的帧槽传进来共用；
-    # 没传时才自己开数据源（WRC 共享内存可多进程读，不受此限）。
-    reader = frame_source if frame_source is not None else (
-        tm.UdpReader() if hasattr(tm, "UdpReader") else tm.ShmReader())
-    shifter = wt.ShiftDetector()
+    reader = None
+    if frame_source is None:
+        reader = tm.UdpReader() if hasattr(tm, "UdpReader") else tm.ShmReader()
     stream = StreamingUpsampler()
     t0 = time.monotonic()
     frames_written = 0
     last_test = -1e9
-    frame_cursor = None                      # 单调时间戳游标：每帧按 pdt 前进，不倒退、不压缩
     block = FS_GEN // 60                     # 50 样本 ≈ 16.7 ms，跟遥测同拍
     # 关键：设备缓冲给到 4 块（约 67 ms）。之前按 16.7 ms 一块喂，主线程一抖就欠载，
     # 欠载的表现就是「滋啦滋啦」的掉音，同时把震感削掉——缓冲太小是罪魁。
     device_blocks = 4
     writer = PeakWriter()
     try:
-        synth = HapticSynth(gain=gain, peak_sink=writer.submit, crash_mode=crash_mode)
+        synth = HapticSynth(gain=gain, peak_sink=writer.submit, crash_mode=crash_mode,
+                            event_sink=getattr(frame_source, "event_sink", None))
         with spk.player(samplerate=FS_OUT, channels=4,
                         blocksize=block * UPSAMPLE * device_blocks) as play:
             while True:
@@ -971,43 +1100,23 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_m
                     synth.fire_crash(1.0)
                     last_test = now
                     print("测试撞击：已触发一次（现场听感用）", flush=True)
-                # 帧槽可能一次攒了多帧（主循环 60 Hz 读 79.8 Hz 的源，一轮排空几包）。
-                # 只取最新一帧会把中间帧的换挡与撞击丢掉——瞬时事件没有第二次机会。
-                drain_fn = getattr(reader, "drain", None)
-                batch = drain_fn() if callable(drain_fn) else None
-                if not isinstance(batch, (list, tuple)):
-                    batch = None
-                if batch is None:
-                    frame = reader.read()
-                    batch = [] if frame is None else [frame]
-                if not batch:
-                    synth.update(None, now)
-                    frame_cursor = None
+                if frame_source is not None:
+                    batch = frame_source.drain(now)
+                    for sig, stamp, shifted in batch:
+                        synth.update(sig, stamp, shifted=shifted)
                 else:
-                    # 一批可能攒了多帧（主循环 60 Hz 读 79.8 Hz 的源，一轮排空几包）。
-                    # 用单调游标给每帧派时间戳，间隔恒为真实遥测周期 pdt：
-                    #   · 整批共用一个 now → dt 撞到 1 ms 下限；
-                    #   · 按 now 均分 → 积压时 dt 被压到 4 ms；
-                    #   · 从 now 往前倒推 → 跨批时间倒流。
-                    # 这三种都会把 |Δsusp|/dt 与 Δspeed/dt 放大数倍，
-                    # 实测把低速过坎（车速 20 km/h、susp_rate 30~78）误判成撞墙 11 次。
-                    pdt = getattr(reader, "packet_dt", 0.0)
-                    pdt = float(pdt) if isinstance(pdt, (int, float)) else 0.0
-                    if pdt <= 0.0:
-                        times = [now] * len(batch)
-                    else:
-                        if frame_cursor is None or frame_cursor < now - 1.0:
-                            frame_cursor = now - (len(batch) - 1) * pdt
-                        times = []
-                        for _ in batch:
-                            times.append(frame_cursor)
-                            frame_cursor += pdt
-                    for frame, t_i in zip(batch, times):
+                    frame = reader.read()
+                    batch = frame is not None
+                    if batch:
                         sig = tm.to_signals(frame, *wt.pad_pedals(_pad()))
-                        shifted = shifter.update(sig["gear"], t_i)
-                        synth.update(sig, t_i, shifted=shifted)
+                        synth.update(sig, now)
+                # 稍微错开的两次 60 Hz 回调不代表断流，短暂保留连续层。
+                if not batch and (synth._last_valid_t is None or now-synth._last_valid_t > 0.035):
+                    synth.update(None, now)
                 low = synth.render(block)
                 STATUS["crashes"] = synth.n_crashes
+                STATUS["landings"] = synth.n_landings
+                STATUS["scrapes"] = synth.n_scrapes
                 STATUS["peak_g"] = synth.peak_g
                 STATUS["peak_dv"] = synth.peak_dv
                 up = stream.process(low)

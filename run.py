@@ -1,4 +1,4 @@
-"""WRC 7 遥测、DualSense 扳机和音圈的单进程入口。"""
+"""DiRT Rally 2.0、WRC 7/9 的遥测、DualSense 扳机和音圈入口。"""
 
 import argparse
 from collections import Counter, deque
@@ -12,6 +12,7 @@ import threading
 import time
 from types import ModuleType
 
+from feedback_stream import Diagnostics, FrameSlot, SignalStream, WHEEL_LABELS
 import haptics_audio as ha
 import haptics_synth as hs
 import launcher
@@ -19,8 +20,7 @@ import mock_patch
 import wrc_telemetry as wt
 
 HZ = 60
-NO_FRAME_S = 5.0
-NEUTRAL_AFTER_S = wt.TRIGGER_TIMEOUT_S
+RECONNECT_S = 2.0
 
 
 class OfflineTriggerModes(IntFlag):
@@ -77,7 +77,12 @@ def load_outputs():
 
 
 def calculate(sim, state, sig, now):
-    accel, _, ratio = state.update(sig, now)
+    state.update(sig, now)
+    return current_effects(sim, state, sig, now)
+
+
+def current_effects(sim, state, sig, now):
+    accel, ratio = sig["pedal"], sig["rpm_ratio"]
     if sim.TRIGGER_FORCE_SCALE == 0:
         # 显式关闭时使用 Off，连换挡的最低振幅也不下发。
         off = (sim.TriggerModes.Off, 0, 0, "OFF")
@@ -91,17 +96,16 @@ def probe_devices():
     pad = "未检测到"
     try:
         import hid
-        if hid.enumerate(vendor_id=0x054C, product_id=0x0CE6):
+        if any(hid.enumerate(vendor_id=0x054C, product_id=pid) for pid in (0x0CE6, 0x0DF2)):
             pad = "已连接"
     except Exception:
         pad = "无法探测（hid 不可用）"
     spk = "未找到"
     try:
         import soundcard as sc
-        for cand in sc.all_speakers():
-            if "dualsense" in cand.name.lower():
-                spk = f"已找到（{cand.name}，{cand.channels} ch）"
-                break
+        endpoint = ha.find_haptic_endpoint(sc)
+        if endpoint is not None:
+            spk = f"已找到（{endpoint.name}，{endpoint.channels} ch）"
     except Exception:
         spk = "无法探测（soundcard 不可用）"
     return f"手柄={pad}，音圈端点={spk}"
@@ -124,7 +128,7 @@ def selftest(*, trigger_scale=None):
     print(f"输出依赖：手柄库={'可用' if pad_library else '跳过'}，音圈库={'可用' if audio_ready else '跳过'}")
     print(f"设备探测：{probe_devices()}")
     print(f"构建标记：{hs.BUILD}")
-    print("自检通过：未连接设备，未打开共享内存")
+    print("软件自检结束，未向手柄写入数据，也未打开游戏遥测源。")
     return 0
 
 
@@ -140,30 +144,54 @@ def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7", crash_mode="stron
         print(f"游戏={game_label(game)}", flush=True)
     sim = load_effects(trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
-    state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
     synth = hs.HapticSynth(gain=gain, crash_mode=crash_mode, peak_sink=lambda *args: None)
-    # 时间以两倍速扫过假驾驶场景，8 秒的 60 Hz 样本能覆盖第 13 秒后的重刹。
     ticks = max(1, round(seconds * HZ))
     counts = (Counter(), Counter())
     ranges = ({}, {})
     audio_samples = 0
+    source_packets = 0
+    if game == "dr2":
+        import dr2_telemetry as dr2
+        adapter = dr2.TelemetryState()
+        slot = FrameSlot()
+        pedals = Pedals(None, dr2)
+        stream = SignalStream(sim.SHIFT_MS, slot, dr2.PACKET_DT)
+        state = stream.state
+    else:
+        state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
     for i in range(ticks):
         now = i / HZ
-        frame = wt.parse(mock_patch.build_frame(2.0 * now, i * 2))
-        base = wt.to_signals(frame)
-        # 假帧没有踏板；用模拟转速和减速信号生成离线踏板输入。
-        braking = base["g_lon"] > 1.0
-        sig = wt.to_signals(frame, pedal=0 if braking else int(base["rpm_ratio"] * 255),
-                            brake=(180 + i % 76) if braking else 0)
-        for tags, spans, (_, _, p1, tag) in zip(counts, ranges, calculate(sim, state, sig, now)):
+        if game == "dr2":
+            batch = []
+            while source_packets*dr2.PACKET_DT <= now + 1e-9:
+                stamp = source_packets * dr2.PACKET_DT
+                source_packets += 1
+                frame = dr2.parse(mock_patch.build_dr2_frame(stamp), seq=source_packets, ts=stamp)
+                batch.append(adapter.update(frame))
+            sig = stream.receive(batch, pedals, now)
+            effects = current_effects(sim, state, sig, now)
+            for sample, stamp, shifted in slot.drain(now):
+                synth.update(sample, stamp, shifted=shifted)
+        else:
+            # WRC 演练按两倍速扫过第 13 秒开始的重刹。
+            frame = wt.parse(mock_patch.build_frame(2.0 * now, i * 2))
+            base = wt.to_signals(frame)
+            braking = base["g_lon"] > 1.0
+            sig = wt.to_signals(frame, pedal=0 if braking else int(base["rpm_ratio"] * 255),
+                                brake=(180 + i % 76) if braking else 0)
+            effects = calculate(sim, state, sig, now)
+            sig["slip_level"] = state.slip_level
+            synth.update(sig, now, shifted=state.shifted)
+        for tags, spans, (_, _, p1, tag) in zip(counts, ranges, effects):
             force = int(p1)
             lo, hi = spans.get(tag, (force, force))
             spans[tag] = min(lo, force), max(hi, force)
             tags[tag] += 1
-        synth.update(sig, now)
         audio_samples += len(synth.render(hs.FS_GEN // HZ)) // 2
 
-    print(f"离线演练：{ticks / HZ:g} 秒，{ticks} 帧，假驾驶时间两倍速，换挡 {state.shift_count} 次")
+    protocol = f"DR2 264 字节模拟包 {source_packets} 个" if game == "dr2" else "WRC 模拟帧，两倍速"
+    print(f"离线演练：{ticks / HZ:g} 秒，{ticks} 帧，{protocol}，换挡 {state.shift_count} 次")
+    print(f"触觉事件：撞击 {synth.n_crashes}，落地 {synth.n_landings}，擦碰 {synth.n_scrapes}")
     for name, tags, spans in zip(("R2", "L2"), counts, ranges):
         summary = "，".join(f"{tag}={tags[tag]}（{spans[tag][0]}~{spans[tag][1]}）" for tag in sorted(tags))
         print(f"{name} 共 {sum(tags.values())} 次，标签次数（力值或振幅字节范围）：{summary}")
@@ -200,43 +228,6 @@ class Pedals:
         return self.telemetry.to_signals(frame, **{k: v for k, v in values.items() if v is not None})
 
 
-class FrameSlot:
-    """主循环与音圈线程共用的帧队列。
-
-    UDP 端口只能被一个 socket 绑定，两个 UdpReader 会争抢 20777：
-    后建的那个直接 OSError，音圈整条线静音（实测症状就是手柄不震、
-    撞墙与路面全无反馈）。所以主循环独占 reader，音圈从这里取。
-
-    存的是队列而不是最新一帧：主循环 60 Hz 读 79.8 Hz 的源，一轮会排空
-    几包，只留最后一帧会让中间帧里的换挡与撞击被直接覆盖——那是瞬时事件，
-    错过就不会再出现。read() 仍保留给只看状态的调用方；音圈走 drain()。
-    """
-
-    packet_dt = 1.0 / 79.8   # DR2 遥测间隔，音圈按它还原一批帧各自的时间戳
-
-    def __init__(self, maxlen=32):
-        self._lock = threading.Lock()
-        self._frames = deque(maxlen=maxlen)
-
-    def put(self, frame):
-        with self._lock:
-            self._frames.append(frame)
-
-    def read(self):
-        """取最新一帧，不清空队列（兼容只看状态的调用方）。"""
-        with self._lock:
-            return self._frames[-1] if self._frames else None
-
-    def drain(self):
-        """取走全部待处理帧，按到达顺序返回；空则返回空列表。"""
-        with self._lock:
-            if not self._frames:
-                return []
-            out = list(self._frames)
-            self._frames.clear()
-            return out
-
-
 class AudioEndpoint:
     def __init__(self, speaker, stop, playing):
         self.speaker = speaker
@@ -264,17 +255,8 @@ class AudioEndpoint:
 
 
 def dualsense_endpoint(soundcard, stop, playing):
-    # 现有查找器可能选中其他多声道设备或双声道手柄；这里两项都要匹配。
-    names = ("dualsense", "wireless controller", "无线控制器", "无线手柄")
-    for speaker in soundcard.all_speakers():
-        if not any(name in (speaker.name or "").casefold() for name in names):
-            continue
-        try:
-            if int(speaker.channels) == 4:
-                return AudioEndpoint(speaker, stop, playing)
-        except Exception:
-            continue
-    return None
+    speaker = ha.find_haptic_endpoint(soundcard)
+    return AudioEndpoint(speaker, stop, playing) if speaker is not None else None
 
 
 def crash_samples(gain):
@@ -290,52 +272,178 @@ def crash_samples(gain):
         yield label, samples
 
 
+def road_samples(gain, crash_mode="strong"):
+    """短驾驶片段只驱动实际遥测算法，不向设备直接灌预制震动。"""
+    scenes = ("平整柏油", "细碎石", "粗碎石", "左侧路肩", "右侧路肩", "落地回弹", "左侧擦碰", "正面撞墙")
+    for scene, label in enumerate(scenes):
+        noise = hs.Noise(20261227)
+        synth = hs.HapticSynth(gain=gain, crash_mode=crash_mode, peak_sink=lambda *_: None)
+        low = []
+        for i in range(84):
+            pos = [0.5]*4
+            sig = dict(speed_kmh=80, susp=pos)
+            if 9 <= i < 63:
+                if scene < 3:
+                    amplitude = (0.002, 0.045, 0.09)[scene]
+                    pos[:] = [0.5+noise.next()*amplitude for _ in pos]
+                    if scene == 2 and i in (16, 28, 35, 52):
+                        pos[i % 3] += 0.20
+                elif scene in (3, 4):
+                    side = scene-3
+                    if 18 <= i < 22:
+                        pos[side] += 0.30
+                    if 25 <= i < 29:
+                        pos[side+2] += 0.26
+                elif scene == 5 and 21 <= i < 25:
+                    pos[:] = [0.85]*4
+                    sig["g_vert"] = 2.4
+                elif scene == 6:
+                    pos[0] = pos[2] = 0.5 + 0.064*math.sin(1.7*i)
+                    sig["g_lat"] = 1.9
+            if scene == 7 and i >= 21:
+                sig["speed_kmh"] = 12.0
+            synth.update(sig, i/HZ)
+            low.extend(synth.render(hs.FS_GEN//HZ))
+        yield label, hs.upsample(low)
+
+
 def crash_demo(gain):
+    return play_demo(crash_samples(gain), "共五次")
+
+
+def play_demo(scenes, description):
     import numpy as np
     import soundcard
     endpoint = dualsense_endpoint(soundcard, threading.Event(), threading.Event())
     if endpoint is None:
         print("未发现四声道 DualSense。请用 USB 数据线连接并启用手柄音频设备。")
         return 3
-    print(f"输出到 {endpoint.name}，请握住手柄。共五次，Ctrl+C 可停止。", flush=True)
+    print(f"输出到 {endpoint.name}，请握住手柄。{description}，Ctrl+C 可停止。", flush=True)
     with endpoint.player(hs.FS_OUT, 4, 3200) as stream:
-        for label, samples in crash_samples(gain):
+        for label, samples in scenes:
             print(label, flush=True)
-            data = np.zeros((hs.FS_OUT, 4), dtype=np.float32)
+            data = np.zeros((max(hs.FS_OUT, len(samples)//2), 4), dtype=np.float32)
             data[:len(samples)//2, 2:] = np.asarray(samples).reshape(-1, 2)
             stream.play(data, hs.FS_OUT)
             time.sleep(0.6)
-    print("对比完成。若左右检查都无反馈，请检查 USB 音频、静音状态和设备占用。")
+    print("体验完成。若左右都无反馈，请检查 USB 音频、静音状态和设备占用。")
     return 0
 
 
-def audio_worker(pedals, seconds, gain, stop, playing, telemetry=None, frame_source=None,
-                 crash_mode="strong"):
-    old_pad = hs._DPAD
-    old_finder = ha.find_haptic_endpoint
+def audio_worker(gain, stop, playing, frame_source, crash_mode="strong"):
+    """握把设备单独重连。只打开匹配的端点，每次重开都丢弃积压事件。"""
     ole32 = None
     initialized = False
     try:
         if os.name == "nt":
-            # SoundCard 在导入线程初始化 COM；独立播放线程也需要初始化。
             ole32 = ctypes.windll.ole32
             status = ole32.CoInitializeEx(None, 0)
             if status < 0:
                 raise OSError(f"音频线程无法初始化 COM：{status & 0xFFFFFFFF:#010x}")
             initialized = True
-        hs._DPAD = pedals
-        ha.find_haptic_endpoint = lambda sc: dualsense_endpoint(sc, stop, playing)
-        rc = hs.run_device(seconds=seconds, gain=gain, telemetry=telemetry,
-                           frame_source=frame_source, crash_mode=crash_mode)
-        if rc:
-            print(f"音圈通道已跳过，状态码 {rc}", flush=True)
+        import soundcard
+        warned = False
+        while not stop.is_set():
+            try:
+                endpoint = dualsense_endpoint(soundcard, stop, playing)
+                if endpoint is None:
+                    raise OSError("未找到四声道 DualSense 音频端点")
+                frame_source.clear()
+                warned = False
+                rc = hs.run_device(gain=gain, frame_source=frame_source,
+                                   crash_mode=crash_mode, endpoint=endpoint)
+                if rc == 0:
+                    return
+                raise OSError(f"音圈返回状态码 {rc}")
+            except KeyboardInterrupt:
+                return
+            except Exception as exc:
+                if not warned:
+                    print(f"握把等待重连（{exc}）。", flush=True)
+                    warned = True
+            finally:
+                playing.clear()
+            stop.wait(RECONNECT_S)
     except Exception as exc:
-        print(f"音圈通道已停用：{exc}", flush=True)
+        print(f"音圈通道无法启动（{exc}）。", flush=True)
     finally:
-        hs._DPAD = old_pad
-        ha.find_haptic_endpoint = old_finder
         if initialized:
             ole32.CoUninitialize()
+
+
+def close_pad(pad):
+    """仅从设备工作线程调用，避免读线程或底层设备卡住遥测循环。"""
+    try:
+        pad.close()
+    except Exception:
+        # 初始化中断时库可能还没有创建 report_thread。
+        try:
+            pad.device.close()
+        except Exception:
+            pass
+
+
+class TriggerLink:
+    """设备枚举、初始化和写入都在后台进行。每次连接只发送新收到的反馈。"""
+
+    def __init__(self, library, sim, off, stop):
+        self.library, self.sim, self.off, self.stop = library, sim, off, stop
+        self.pad = None
+        self.last_sent = False
+        self._pending = deque(maxlen=1)
+        self._wake = threading.Event()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+
+    def send(self, r2, l2):
+        if self.pad is not None:
+            self._pending.append((r2, l2))
+            self._wake.set()
+
+    def _worker(self):
+        warned = False
+        while not self.stop.is_set():
+            pad = None
+            try:
+                pad = open_pad(self.library)
+                self._pending.clear()
+                self._wake.clear()
+                self.pad = pad
+                print(f"手柄已连接，扳机输出 {HZ} Hz。", flush=True)
+                while not self.stop.is_set():
+                    self._wake.wait(wt.TRIGGER_TIMEOUT_S)
+                    self._wake.clear()
+                    if self.stop.is_set():
+                        break
+                    reader = getattr(pad, "report_thread", None)
+                    if not getattr(pad, "connected", True) or (reader is not None and not reader.is_alive()):
+                        raise OSError("手柄已断开")
+                    try:
+                        r2, l2 = self._pending.pop()
+                    except IndexError:
+                        r2 = l2 = self.off  # 主线程无响应也主动释放
+                    push(self.sim, pad, r2, l2)
+                    warned = False
+                    self.last_sent = True
+            except Exception as exc:
+                if not warned:
+                    print(f"扳机等待重连（{exc}）。", flush=True)
+                    warned = True
+            finally:
+                self.pad = None
+                self.last_sent = False
+                if pad is not None:
+                    if getattr(pad, "connected", True):
+                        release(self.sim, pad, self.off)
+                    # 旧设备的底层读取可能阻塞，不能拖住下一次 USB 重连。
+                    closer = threading.Thread(target=close_pad, args=(pad,), daemon=True)
+                    closer.start()
+                    closer.join(timeout=0.25)
+            self.stop.wait(RECONNECT_S)
+
+    def finish(self):
+        self.stop.set()
+        self._wake.set()
+        self.thread.join(timeout=0.75)
 
 
 def open_pad(library):
@@ -343,14 +451,22 @@ def open_pad(library):
     original_write = pad.writeReport
 
     def write_report(report):
-        # 两条 HID 写入路径都不能启用传统震动，否则会抢占 USB 音圈。
+        # pydualsense 每读一份输入就想回写一次。主程序按 60 Hz 一次写完两边，
+        # 避免后台线程抢发尚未更新完整的扳机字节和过期指令。
+        if threading.current_thread() is getattr(pad, "report_thread", None):
+            return
+        # USB HID 只设置两侧扳机，保留音圈输出。
         if report and report[0] == 0x02:
             report[1] &= 0x0C
             report[2] = 0
         return original_write(report)
 
     pad.writeReport = write_report
-    pad.init()
+    try:
+        pad.init()
+    except Exception:
+        close_pad(pad)
+        raise
     return pad
 
 
@@ -446,7 +562,11 @@ def install_console_cleanup(sim, pad, off):
             # 2 = CLOSE（点 X / 关窗）, 5 = LOGOFF, 6 = SHUTDOWN
             if event in (2, 5, 6):
                 try:
-                    release(sim, pad, off)
+                    if isinstance(pad, TriggerLink):
+                        pad.stop.set()
+                    current = pad.pad if isinstance(pad, TriggerLink) else pad
+                    if current is not None:
+                        release(sim, current, off)
                 except Exception:
                     pass
                 return 1
@@ -474,7 +594,11 @@ def status_worker(pending, stop):
         line = (f"状态：取帧 {hz:.1f} Hz｜已读 {frames} 帧｜档位 {gear}｜转速 {rpm}｜转速比 {ratio}｜"
                 f"R2 {r2[3]} 力度 {int(r2[2])}｜L2 {l2[3]} 力度 {int(l2[2])}｜"
                 f"扳机{'已下发' if sent else '未下发'}｜音圈{'运行中' if playing else '未运行'}")
+        if sig is not None:
+            line += f"｜轮速{WHEEL_LABELS.get(sig.get('wheel_status'), '未知')}"
         stats = getattr(hs, "STATUS", None) or {}
+        if stats.get("landings") or stats.get("scrapes"):
+            line += f"｜落地 {stats['landings']} 次｜擦碰 {stats['scrapes']} 次"
         if stats.get("crashes"):
             line += f"｜撞击 {stats['crashes']} 次（观测峰值 {stats['peak_g']:.1f} G / 减速 {stats['peak_dv']:.0f} m/s2）"
         if first_wait is not None:
@@ -496,7 +620,21 @@ def status_worker(pending, stop):
             return
 
 
-def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigger_scale=None, game="wrc7", crash_mode="strong"):
+def console_key():
+    """仅读取本程序的活动控制台，不注册全局按键。"""
+    if os.name == "nt" and sys.stdin is not None and sys.stdin.isatty():
+        import msvcrt
+        if msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0"):
+                msvcrt.getwch()
+            else:
+                return key.lower()
+    return None
+
+
+def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *,
+         trigger_scale=None, game="wrc7", crash_mode="strong", udp_forward=None):
     telemetry = wt
     if game == "dr2":
         import dr2_telemetry as telemetry
@@ -509,44 +647,54 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
     pad_library, audio_ready = load_outputs()
     sim = load_effects(pad_library, trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
-    pad = None
     audio_thread = None
+    link = None
     stop = threading.Event()
     audio_playing = threading.Event()
-    reader = telemetry.UdpReader() if game == "dr2" else telemetry.ShmReader()
-    # UDP 只能被一个 socket 绑定，主循环独占 reader，音圈从帧槽取最新帧。
-    frame_slot = FrameSlot() if game == "dr2" else None
+    diagnostics = Diagnostics(game, hs.BUILD)
     off = (sim.TriggerModes.Off, 0, 0, "OFF")
+    if game == "dr2":
+        try:
+            reader = telemetry.UdpReader(udp_forward) if udp_forward else telemetry.UdpReader()
+        except OSError as exc:
+            import errno
+            if exc.errno not in (errno.EADDRINUSE, 10048):
+                raise
+            print("本机 UDP 20777 已被占用。请检查是否重复启动程序，"
+                  "或按 README 的 SimHub 说明设置单向转发。", flush=True)
+            return 2
+        if udp_forward:
+            print(f"DR2 已启用本机 UDP 转发，127.0.0.1:{udp_forward}。", flush=True)
+    else:
+        reader = telemetry.ShmReader()
+    frame_slot = FrameSlot(diagnostics.event) if audio_ready else None
+    stream = SignalStream(sim.SHIFT_MS, frame_slot, getattr(telemetry, "PACKET_DT", 0.0))
+    pedals = Pedals(None, telemetry)
     try:
         if pad_library is not None:
-            try:
-                pad = open_pad(pad_library)
-                print(f"手柄扳机输出已启动：{HZ} Hz")
-                global _console_handler
-                _console_handler = install_console_cleanup(sim, pad, off)
-            except Exception as exc:
-                print(f"手柄通道已跳过：{exc}")
-        pedals = Pedals(pad, telemetry)
+            link = TriggerLink(pad_library, sim, off, stop)
+            link.thread.start()
+            global _console_handler
+            _console_handler = install_console_cleanup(sim, link, off)
         if audio_ready:
             audio_thread = threading.Thread(target=audio_worker,
-                                            args=(pedals, seconds, gain, stop, audio_playing,
-                                                  telemetry, frame_slot, crash_mode),
+                                            args=(gain, stop, audio_playing, frame_slot, crash_mode),
                                             daemon=True)
             audio_thread.start()
 
-        # DR2 的帧标定由 UdpReader 完成；扳机状态消费两种源共用的 signals 字典。
-        state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
         pending = deque(maxlen=1)  # 终端慢时只保留最新快照，主循环不等待。
         wait_hint = f"最多等 {wait:g} 秒" if wait else "不限时"
         idle_hint = (f"，连续 {idle_exit:g} 秒无新帧则退出" if idle_exit else "，常驻不退出")
         source_hint = "等待 UDP 数据包（进赛道才会发包）" if game == "dr2" else "等待共享内存遥测首帧"
         print(f"正在{source_hint}（{wait_hint}）{idle_hint}。"
               "任何时候都可以先开本程序再进游戏；关窗口或 Ctrl+C 停止。", flush=True)
+        print("在本窗口按 D 保存最近五秒的反馈摘要。"
+              + ("按 R 重新标定轮速和悬挂。" if game == "dr2" else ""), flush=True)
         threading.Thread(target=status_worker, args=(pending, stop), daemon=True).start()
         start = next_tick = status_at = time.monotonic()
         last_new = None
         frames = status_frames = 0
-        last_frame = last_sig = None
+        last_sig = None
         warned_odd = False
         warned_read = False
         next_game_check = start
@@ -577,7 +725,14 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
             drain_max = getattr(reader, "drain_max", 1)
             if not isinstance(drain_max, int) or drain_max < 1:
                 drain_max = 4
-            got_frame = None
+            key = console_key()
+            if key == "d":
+                diagnostics.export(now)
+            elif key == "r" and game == "dr2":
+                reader.recalibrate()
+                stream.reset(now)
+                print("正在重新标定轮速和悬挂。", flush=True)
+            batch = []
             for _ in range(drain_max):
                 try:
                     frame = reader.read()
@@ -589,17 +744,11 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
                     break
                 if frame is None:
                     break
-                got_frame = frame
+                batch.append(frame)
                 frames += 1
                 warned_odd = warned_read = False
-                if frame_slot is not None:
-                    frame_slot.put(frame)
-            if last_frame is not None and now - last_new >= NEUTRAL_AFTER_S:
-                # 旧帧会在短断流期间复用，恢复首帧不可与上一段比较挡位或抓地力。
-                state.update(None, now)
-                last_frame = last_sig = None
-            if got_frame is not None:
-                last_frame, last_new = got_frame, now
+            if batch:
+                last_new = now
             elif getattr(reader, "stuck_odd", False) and not warned_odd:
                 print("遥测序号持续为奇数，读到了半帧；等待补丁恢复。", flush=True)
                 warned_odd = True
@@ -613,22 +762,20 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
             if seconds and now - start >= seconds:
                 print("已达到指定运行时长，退出。")
                 break
-            if last_frame is not None and now - last_new < NEUTRAL_AFTER_S:
-                last_sig = pedals.signals(last_frame)
-                r2, l2 = calculate(sim, state, last_sig, now)
+            pedals.pad = link.pad if link is not None else None
+            last_sig = stream.receive(batch, pedals, now)
+            if last_sig is not None:
+                r2, l2 = current_effects(sim, stream.state, last_sig, max(now, stream.cursor))
             else:
                 r2 = l2 = off
-            if pad is not None:
-                try:
-                    push(sim, pad, r2, l2)
-                except Exception as exc:
-                    print(f"手柄输出失败，该通道已停用：{exc}")
-                    release(sim, pad, off)
-                    pad = None
+            if link is not None:
+                link.send(r2, l2)
+            sent = link is not None and link.last_sent
+            diagnostics.report(now, last_sig, r2, l2, sent, audio_playing.is_set())
             elapsed = now - status_at
             if elapsed >= 2.0:
                 pending.append(((frames - status_frames) / elapsed, frames, last_sig,
-                                r2, l2, pad is not None, audio_playing.is_set(),
+                                r2, l2, sent, audio_playing.is_set(),
                                 now - start if last_new is None else None, detected_game))
                 status_at, status_frames = now, frames
             next_tick += 1.0 / HZ
@@ -640,13 +787,14 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
     finally:
         stop.set()
         try:
-            if pad is not None:
-                release(sim, pad, off)
+            if link is not None:
+                link.finish()
         finally:
-            # 不调用可能等待手柄读线程的关闭方法。
             reader.close()
             if audio_thread is not None and audio_thread.ident is not None:
-                audio_thread.join(timeout=0.5)
+                audio_thread.join(timeout=1.5)
+            if udp_forward:
+                print(f"本机已转发 {reader.forwarded} 包，发送失败 {reader.forward_errors} 包。")
     return 0
 
 
@@ -659,10 +807,12 @@ class ChineseArgumentParser(argparse.ArgumentParser):
 def main():
     parser = ChineseArgumentParser(add_help=False, usage=argparse.SUPPRESS)
     parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-V", "--version", action="version", version=f"Rally DualSense {hs.BUILD}")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", nargs="?", type=float, const=8.0)
     modes.add_argument("--crash-demo", action="store_true")
     modes.add_argument("--trigger-demo", action="store_true")
+    modes.add_argument("--road-demo", action="store_true")
     parser.add_argument("--crash-mode", choices=hs.CRASH_MODES, default="strong")
     modes.add_argument("--selftest", action="store_true")
     modes.add_argument("--find-game", action="store_true")
@@ -673,6 +823,7 @@ def main():
     # 这里写死数字会把模块默认值盖掉——改 simulate.py 等于白改（v0.2.3 踩过）。
     parser.add_argument("--trigger-scale", type=float, default=None, metavar="0~1")
     parser.add_argument("--idle-exit", type=float, default=0.0)
+    parser.add_argument("--udp-forward", type=int, metavar="PORT")
     parser.add_argument("--test-crash", action="store_true")
     parser.add_argument("--exit-with-game", action="store_true")
     game_choices = (*launcher.GAMES, "auto")
@@ -682,15 +833,25 @@ def main():
         parser.exit(2, f"--game 参数无效，可选值：{'、'.join(game_choices)}。\n")
     if args.trigger_scale is not None and not 0.0 <= args.trigger_scale <= 1.0:
         parser.error("扳机力度缩放无效")
+    options = {}
+    if args.udp_forward is not None:
+        import dr2_telemetry as dr2
+        if (args.game != "dr2" or not dr2.valid_forward_port(args.udp_forward)
+                or args.dry_run is not None or args.crash_demo or args.trigger_demo
+                or args.find_game or args.selftest or args.road_demo):
+            parser.exit(2, "--udp-forward 仅限 DR2 实时模式，端口 1024~65535，不能是 20777。\n")
+        options["udp_forward"] = args.udp_forward
     if args.help:
-        print("用法：run.py [--dry-run [秒数] | --selftest | --find-game | --crash-demo | --trigger-demo]"
+        print("用法：run.py [--version] [--dry-run [秒数] | --selftest | --find-game | --crash-demo | --trigger-demo | --road-demo]"
               " [-s 秒数] [--wait 秒数] [--gain 增益]"
-              " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
+              " [--udp-forward 端口] [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
               f" [--game {{{','.join(game_choices)}}}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
               "--trigger-scale 同时缩放 R2/L2 扳机力度（0.0~1.0，不传则用默认力度 0.70）。\n"
+              "--udp-forward 端口 仅 DR2 实时模式把遥测转发至本机另一端口，默认关闭。\n"
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
+              "--road-demo 无需游戏，测试路面、左右路肩、落地、擦碰与正面撞击。\n"
               "--crash-demo 无需游戏，依次测试左右握把、原版、加强同相和加强反相。\n"
               "--trigger-demo 无需游戏，按提示操作扳机，体验打滑、换挡和抱死。\n"
               "--crash-mode strong（默认加强）、classic（原版）、reverse（右侧碰撞反相）。\n"
@@ -716,6 +877,8 @@ def main():
         parser.error("空闲退出秒数无效")
     if not math.isfinite(args.gain) or args.gain < 0:
         parser.error("增益无效")
+    if args.road_demo:
+        return play_demo(road_samples(args.gain, args.crash_mode), "共八段")
     if args.crash_demo:
         return crash_demo(args.gain)
     if args.trigger_demo:
@@ -730,7 +893,7 @@ def main():
                        crash_mode=args.crash_mode)
     return live(seconds, args.gain, args.wait, args.idle_exit,
                 exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game,
-                crash_mode=args.crash_mode)
+                crash_mode=args.crash_mode, **options)
 
 
 if __name__ == "__main__":

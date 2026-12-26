@@ -50,11 +50,14 @@ def build_frame(t, seq):
     gear, ratio, braking = _rpm_ratio(t)
     rpm = IDLE + (REDLINE - IDLE) * ratio
 
-    # 车速：跟着挡位与转速比走，刹车段快速衰减
-    v = CAR_TOP_MS * (0.06 * gear + 0.14 * ratio)
-    if braking:
-        v *= max(0.0, 1.0 - (t % 20.0 - GEARS * GEAR_SECONDS) * 0.28)
-    lateral = 0.9 * math.sin(t * 0.8)
+    # 换挡只让发动机转速回落。保持车速连续，避免每次升挡在回放中造出一次碰撞。
+    cycle = t % 20.0
+    drive = GEARS * GEAR_SECONDS
+    if cycle < drive:
+        v = CAR_TOP_MS * (0.04 + 0.96 * cycle / drive)
+    else:
+        v = CAR_TOP_MS * max(0.0, 1.0 - (cycle-drive) / 4.0)
+    lateral = min(0.9, v*0.2) * math.sin(t * 0.8)
 
     # 加速度：纵向=挡位推进（加速段为正），垂直起伏
     a_forward = 6.0 * ratio if not braking else -14.0
@@ -91,6 +94,44 @@ def build_frame(t, seq):
                       travel[0], travel[1], travel[2], travel[3],
                       pos[0], pos[1], pos[2], pos[3],
                       w[0], w[1], w[2], w[3])
+
+
+def build_dr2_frame(t):
+    """8 秒 DR2 演练。按 extradata=3 布局独立编码，不开 UDP 端口。"""
+    phase = t % 8.0
+    x = [0.0] * 66
+    x[0] = t
+    speed = min(28.0, 3.0+5.0*phase) - max(0.0, phase-5.0)*7.0
+    if phase >= 6.8:
+        speed = 0.0
+    x[7] = x[10] = speed
+    x[11], x[16] = 1.0, 1.0
+    for i in range(4):
+        x[17+i] = 20.0 + 2.0*math.sin(phase*14+i)
+        x[21+i] = 28.0*math.cos(phase*14+i)
+        if 3.70 <= phase < 4.0 or phase >= 6.85:
+            x[17+i], x[21+i] = 20.0, 0.0
+        if 4.0 <= phase < 4.04:
+            x[17+i], x[21+i] = 29.0, 600.0
+        if 4.6 <= phase < 4.92 and i in (0, 2):
+            x[17+i] += 3.0 * math.sin(phase*60)
+            x[21+i] += 180.0 * math.cos(phase*60)
+        if 6.8 <= phase < 6.85:
+            x[17+i], x[21+i] = 14.0, -500.0
+        ratio = 1.0 + (i-1.5)*0.012
+        if i >= 2 and 0.5 <= phase <= 1.8:
+            ratio += min(0.6, (phase-0.5)*0.8)
+        if i < 2 and 5.2 <= phase < 6.6:
+            ratio -= min(0.65, (phase-5.2)*0.8)
+        x[25+i] = speed * ratio
+    x[29] = 0.9 if phase < 5.0 else 0.0
+    x[31] = 0.88 if 5.0 <= phase < 6.8 else 0.0
+    x[33] = 1 + int(phase >= 1.9) + int(phase >= 3.4)
+    x[34] = 1.9 if 4.6 <= phase < 4.92 else 0.0
+    x[35] = -0.71 if x[31] else 0.0
+    x[37] = 100.0 if not speed else 800.0 * min(0.99, 0.32 + (phase % 1.7)*0.41)
+    x[63] = 800.0
+    return struct.pack("<66f", *x)
 
 
 def main():

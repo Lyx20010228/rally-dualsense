@@ -205,19 +205,16 @@ def list_endpoints():
 
 
 def find_haptic_endpoint(sc, want_min_channels=4):
-    """找 DualSense 的 4 声道端点。名字匹配 + 声道数兜底。"""
-    cands = []
+    """名称和四声道布局必须同时匹配。避免向普通多声道音箱写触觉。"""
+    names = ("dualsense", "wireless controller", "无线控制器", "无线手柄")
     for spk in sc.all_speakers():
-        name = (spk.name or "")
         try:
-            ch = int(spk.channels)
-        except Exception:         # noqa: BLE001
-            ch = 0
-        if ch >= want_min_channels:
-            cands.append(spk)
-        elif "dualsense" in name.lower() or "wireless controller" in name.lower():
-            cands.append(spk)
-    return cands[0] if cands else None
+            if int(spk.channels) == want_min_channels and any(
+                    name in (spk.name or "").casefold() for name in names):
+                return spk
+        except (AttributeError, TypeError, ValueError, OSError):
+            continue
+    return None
 
 
 def default_loopback(sc):

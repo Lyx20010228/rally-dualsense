@@ -90,14 +90,11 @@ class TestTriggerScale(unittest.TestCase):
             ("SLIP", lambda: sim.effect_for_r2(FakeState(slip=True), 250, 0.5, 0), sim.MODE_RIGID, 0, 6, 4),
             ("BRAKE", lambda: sim.effect_for_l2(FakeState(), 250, 0), sim.MODE_RIGID, 0, 80, 56),
             ("ABS", lambda: sim.effect_for_l2(FakeState(lock=True), 250, 0), sim.MODE_RIGID, 0, 80, 56),
-            ("ABS_REL", lambda: sim.effect_for_l2(FakeState(lock=True), 250, 0.05), sim.MODE_RIGID, 0, 9, 6),
+            ("ABS_REL", lambda: sim.effect_for_l2(FakeState(lock=True), 250, 0.05), sim.MODE_RIGID, 0, 24, 16),
         )
         for tag, effect, mode, p0, original, scaled in cases:
-            for scale, expected in ((1.0, original), (0.70, scaled), (0.0, 0)):
-                if tag == "SHIFT":
-                    # 换挡参与缩放但有 SHIFT_SCALE_FLOOR 下限：离散事件要压得过
-                    # 常态阻力，又不该在低力度下维持满幅猛顶。
-                    expected = int(original * max(scale, sim.SHIFT_SCALE_FLOOR))
+            for scale, expected in ((1.0, original), (0.70, scaled), (0.0, 0),
+                                    (0.01, int(original * 0.01)), (0.35, int(original * 0.35))):
                 with self.subTest(tag=tag, scale=scale), patch.object(sim, "TRIGGER_FORCE_SCALE", scale):
                     result = effect()
                     self.assertEqual(result, (mode, p0, expected, tag))

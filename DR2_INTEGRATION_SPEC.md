@@ -1,115 +1,38 @@
 # DR2 接入规格（run.py / launcher.py / launch_dr2.bat）
 
-> 目标：让 `--game dr2` 走原生 UDP 源，并照 WRC 9 的方式走 Steam 启动项。
-> 前提：`dr2_telemetry.py` 已完成并验收（143 测试全绿），**本轮不改它**。
+> 本页说明 v0.3.0 的接入方式，原生字段和量程约定见 [DR2_SPEC.md](DR2_SPEC.md)。
 
-## 一、核心设计决策（已定，不要推翻）
+## 一、入口与协议
 
-1. **DR2 必须显式 `--game dr2`，不纳入 `auto`。**
-   理由：WRC 用共享内存（等文件出现），DR2 用 UDP（绑端口收包），两种源的启动时序和失败模式完全不同；
-   auto 若检测到 DR2 却仍用 ShmReader 会永久卡住等首帧。
-   因此 `launcher.running_game()` 必须跳过带 `udp` 标记的游戏。
+1. DR2 必须显式指定 `--game dr2`。WRC 7/9 从共享内存读快照，`auto` 只在这两款游戏之间识别。
+2. `--game dr2 --dry-run 8` 使用 264 字节的 DR2 模拟包，实际经过解析、逐轮标定、轮速校验及触觉合成。WRC 演练使用 96 字节模拟帧。
+3. `feedback_stream.SignalStream` 将同一批遥测按顺序转换为握把与扳机共用的状态。换挡事件只判定一次。USB 设备的打开、重连和关闭在各自的工作线程中完成。
 
-2. **`dry_run()` 不需要支持 DR2。** 它的模拟帧是 WRC 的 96 字节格式，保持走 `wrc_telemetry` 不动。
+## 二、运行时数据流
 
-3. **遥测模块按 game 选择，其余下游（haptics_synth / trigger / 音圈）一行不改。**
-   两个模块的 `to_signals()` 契约已逐键对齐（22 键）。
+`run.live` 按游戏选择 `dr2_telemetry` 或 `wrc_telemetry`。DR2 由 `UdpReader` 完成逐包标定，WRC 使用 `ShmReader` 读取共享内存。两者都经 `Pedals.signals` 注入可用的真实踏板行程。DR2 遥测里的零开度也是有效值，仅在开度不可用时才使用手柄值。
 
-## 二、run.py 改动
+- DR2 主循环独占本机 UDP 20777，按轮次排空最多四个包。根据 79.8 Hz 包周期给同批数据分配时刻。WRC 按共享内存的序号接收新帧。
+- 扳机读取当前状态并按 60 Hz 下发。握把消费队列中所有未过期的新帧，保留同批中间包的瞬时事件。设备断线或重连时不重放过期反馈。
+- 可选 `--udp-forward PORT` 只在 DR2 实时模式下将原始有效包转发至本机其他非特权端口，默认关闭。发送异常不影响正常读取。
+- 按 R 调用 `UdpReader.recalibrate`，同时清空下游状态。按 D 在程序目录保存最近五秒的反馈和事件摘要。
+- 有效包中断 250 毫秒后释放扳机。握把的连续层提前淡出，达到半秒后重建微分基线。短暂丢包不会单独清空车辆标定。
 
-### 2.1 `--game` 选项
+## 三、游戏检测
 
-- `choices` 补 `dr2`，帮助文本改成「wrc7、wrc9、dr2、auto」
-- 参数校验失败时的提示语同步更新
-- `game_label()` 无需改（走 `launcher.GAMES[game]["display_name"]`）
+`launcher.GAMES["dr2"]` 注册了 Steam appid 690790 和进程名 `dirtrally2.exe`。DR2 原生支持 UDP，无需补丁。`running_game()` 仅匹配共享内存游戏，`game_running("dirtrally2.exe")` 仍然可用，供 `--exit-with-game --game dr2` 检查进程退出。
 
-### 2.2 模块选择
+## 四、Steam 启动
 
-在 `live()` 开头按 game 选模块：
-
-```python
-telemetry = dr2_telemetry if game == "dr2" else wt
-```
-
-`run.py` 顶部 `import wrc_telemetry as wt` 保持；`dr2_telemetry` 用局部 import（避免无谓的 socket 依赖加载）。
-
-### 2.3 Pedals 注入
-
-`Pedals` 当前在 `signals()` 里硬编码 `wt.to_signals`。改为可注入：
-
-```python
-def __init__(self, pad, telemetry=None):
-    self.pad = pad
-    self.telemetry = telemetry or wt
-    self.state = self
-
-def signals(self, frame):
-    values = {"pedal": self.R2, "brake": self.L2}
-    return self.telemetry.to_signals(frame, **{k: v for k, v in values.items() if v is not None})
-```
-
-调用处 `Pedals(pad)` → `Pedals(pad, telemetry)`。
-
-### 2.4 live() 内的源与状态
-
-- `reader = wt.ShmReader()` → `reader = telemetry.UdpReader() if game == "dr2" else telemetry.ShmReader()`
-- `state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)` → `state = telemetry.TelemetryState(shift_ms=sim.SHIFT_MS)`
-- `reader.stuck_odd` → `getattr(reader, "stuck_odd", False)`（DR2 无此概念）
-- 首帧等待提示对 DR2 换个说法：WRC 是「等待共享内存」，DR2 是「等待 UDP 数据包（进赛道才会发包）」
-
-## 三、launcher.py 改动
-
-### 3.1 GAMES 增加条目
-
-```python
-"dr2": {"display_name": "DiRT Rally 2.0", "exe": "dirtrally2.exe", "app_ids": (690790,),
-        "match_name": "DiRT Rally 2.0", "config_dir": "DiRT Rally 2.0", "udp": True},
-```
-
-顺序放在 wrc9 之后。
-
-### 3.2 补丁检查
-
-`patch_installed()` 是 WRC 专用（查 `WrcInjectionPayload.dll` 等）。DR2 走原生 UDP，**不需要任何补丁**。
-
-- 增加 game 参数或按目录判断：DR2 直接视为「无需补丁」
-- 输出文案对 DR2 改成「遥测：原生 UDP，无需补丁」
-
-### 3.3 running_game() 排除 DR2
-
-```python
-keys_by_exe = {spec["exe"].casefold(): key for key, spec in GAMES.items() if not spec.get("udp")}
-```
-
-`game_running("dirtrally2.exe")` 仍需正常工作（`--exit-with-game --game dr2` 依赖它），只排除 `running_game()` 的自动匹配。
-
-## 四、launch_dr2.bat
-
-照 `launch.bat` 复制，改动：
-
-1. 三处 `--exit-with-game` 之后追加 `--game dr2`
-2. 未收到游戏路径时的错误提示改为 `launch_dr2.bat`
-3. **编码与换行必须与现有 launch.bat 一致**：GBK + CRLF（用 `open(..., "w", encoding="gbk", newline="\r\n")` 写）
-4. 保留 `pushd "%~dp0"`、`popd`、`chcp 65001`、同步执行 `%*` 的骨架——Steam 靠这一行判断「游戏在运行」
-
-Steam 启动项（由主代理告知用户，不用你填）：
-`"E:\Apps\wrc7_dualsense\launch_dr2.bat" %command%`
+`launch_dr2.bat` 在脚本目录中查找可执行文件，后台启动反馈程序后同步执行 Steam 提供的游戏命令。批处理保留 Windows CRLF 换行。启动项示例见 [README](README.md)。
 
 ## 五、验收
 
-1. `python -m unittest discover -q` → 143 条零回归（新增用例另计）
-2. 新增最少 4 条测试：
-   - `--game dr2` 参数解析通过，非法值仍报错
-   - `Pedals(pad, telemetry)` 注入后走对应 `to_signals`
-   - `launcher.GAMES` 含 dr2 且 appid=690790
-   - `running_game()` 不返回 dr2
-3. `python run.py --game dr2 --help` 能正常打印
-4. `python run.py --game dr2 --dry-run 3` 能跑完不崩（dry_run 走 WRC 模拟帧，属预期）
-5. **不要启动游戏、不要打包 exe、不要改 haptics_synth.py**
+```powershell
+python -B -m unittest discover
+python -B run.py --game dr2 --dry-run 8
+python -B run.py --game wrc9 --dry-run 8
+python -B integrate_check.py 18
+```
 
-## 六、边界
-
-- 只改 `run.py`、`launcher.py`，新建 `launch_dr2.bat` 与对应测试
-- 不改 `dr2_telemetry.py`、`wrc_telemetry.py`、`haptics_synth.py`、`simulate.py`
-- 不安装依赖、不打包
-- 注释用简体中文
+自动化测试覆盖实录中途接入、换车、两种协议、回环转发、重连和方向性。真实 USB 测试还需要检查设备枚举、手动拔插后的恢复、两侧扳机释放以及握把方向。运行 `road_demo.bat`、`trigger_demo.bat` 和 `crash_demo.bat` 前请先退出其他反馈程序。

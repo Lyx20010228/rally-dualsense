@@ -2,15 +2,17 @@
 
 给 PC 版 **DiRT Rally 2.0、WRC 7 和 WRC 9** 加上 DualSense 握把震动和自适应扳机。
 
-左轮压上路肩，左手的颠簸感更明显。加速时车轮空转，R2 的阻力会减轻。刹车踩到车轮抱死，L2 会一松一紧。撞墙时，两侧握把会同时给出一记重震。
+单侧压路肩时，同侧握把会短促地震一下。飞坡落地时两侧先压下再回弹，持续侧擦会有偏向一侧的摩擦感，正面撞墙会给出一记重震。车轮开始空转时，R2 逐渐变轻。临近抱死时 L2 会松动，随后有节奏地抓放。
 
-**[下载 Windows 64 位便携包（v0.2.7）](https://github.com/Lyx20010228/rally-dualsense/releases/latest/download/Rally-DualSense-Grip-Win64.zip)** · [所有版本](https://github.com/Lyx20010228/rally-dualsense/releases) · [更新记录](https://github.com/Lyx20010228/rally-dualsense/blob/main/CHANGELOG.md)
+**[下载 Windows 64 位便携包（v0.3.0）](https://github.com/Lyx20010228/rally-dualsense/releases/latest/download/Rally-DualSense-Grip-Win64.zip)** · [所有版本](https://github.com/Lyx20010228/rally-dualsense/releases) · [更新记录](https://github.com/Lyx20010228/rally-dualsense/blob/main/CHANGELOG.md)
 
 适用于 Windows 10/11 和 Steam 版游戏。下载 ZIP 后解压即可，无需安装 Python。手柄要用 **USB 数据线** 连接，蓝牙下无法使用本项目的握把震动。
 
 ## 先试试手柄
 
-不用开游戏。解压后双击 `crash_demo.bat`，握住手柄，按顺序感受五次震动。
+**先双击 `road_demo.bat`。** 不用开游戏。握住手柄，按屏幕提示依次体验平整柏油、细碎石、粗碎石、左路肩、右路肩、落地回弹、左侧擦碰和正面撞墙。演示用模拟遥测驱动实际算法，不会更改游戏设置。
+
+**对比撞击**　双击 `crash_demo.bat`，握住手柄，按顺序感受五次震动。
 
 | 顺序 | 你会感觉到什么 |
 | --- | --- |
@@ -21,7 +23,7 @@
 
 想比较 B 和 C，可以多跑几次。测试结束后程序会退出，**不会自动切换游戏里的模式**。如果两侧都没动，先看下方的[常见问题](#常见问题)。
 
-**测试扳机**可以双击 `trigger_demo.bat`，或运行 `.\Rally-DualSense.exe --trigger-demo`。按窗口提示操作，整个过程约 16 秒。先慢慢扣下两个扳机，再保持 R2，体验油门减阻、打滑和两次换挡。最后松开 R2、扣住 L2，感受刹车临近抱死时的减阻和随后的 ABS 抓放。测试用的是你实际扣下的行程，车轮状态由程序模拟。按 `Ctrl+C` 可以提前结束。
+**测试扳机**　双击 `trigger_demo.bat`，或运行 `.\Rally-DualSense.exe --trigger-demo`。按窗口提示操作，整个过程约 16 秒。先慢慢扣下两个扳机，再保持 R2，体验油门减阻、打滑和两次换挡。最后松开 R2、扣住 L2，感受刹车临近抱死时的减阻和随后的 ABS 抓放。测试用的是你实际扣下的行程，车轮状态由程序模拟。按 `Ctrl+C` 可以提前结束。
 
 ## 让游戏发出遥测数据
 
@@ -42,6 +44,17 @@ My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml
 ```
 
 保存后重新启动游戏。保留 `extradata="3"`，程序需要这个格式的 264 字节数据包。**进入赛段后**再看有没有数据，停在菜单里可能一直显示等待。
+
+#### 同时使用 SimHub 或其他遥测工具
+
+本程序默认只监听本机 UDP 20777，不转发数据。两个程序需要不同的监听端口，下面的接法任选一种，避免让它们相互转发。
+
+- 如果 SimHub 已负责接收游戏数据，让游戏和 SimHub 使用同一个非 20777 的空闲端口，再按 [SimHub UDP 转发说明](https://github.com/SHWotever/SimHub/wiki/Sharing-UDP-data-with-other-applications)把原始包转发给 `127.0.0.1:20777`。本程序正常启动即可。
+- 如果游戏直接发给本程序，保留上面的 XML。让另一个工具监听本机 20778，再按下面的命令运行。只有合法的 264 字节包会原样转发。目标端口可换成 1024 到 65535 之间的其他空闲端口，不能填 20777。
+
+```powershell
+.\Rally-DualSense.exe --game dr2 --udp-forward 20778
+```
 
 ### WRC 7 / WRC 9
 
@@ -77,6 +90,19 @@ My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml
 
 设好后直接从 Steam 启动游戏即可，不用再手动开一份。退出游戏约 8 秒后，反馈程序也会退出。想恢复原来的启动方式，删除刚加的启动选项即可。
 
+## 运行状态与按键
+
+每两秒显示一次遥测帧率、挡位、扳机指令、握把状态和轮速可信度。手柄或四声道端点断开后，程序会分别尝试重连。重新连接 USB 时不用退出游戏。
+
+| 窗口显示 | 含义 |
+| --- | --- |
+| 轮速校验中 | DR2 正等待足够的有效样本。基础阻力、换挡和车身反馈仍可用。 |
+| 轮速可用 | 可以给出打滑和抱死提示。 |
+| 轮速当前帧无效 | 例如车辆停稳，当前包缺少可用于判断的轮速。 |
+| 轮速不可靠 | 近期有大量四轮近似同速的记录。暂停轮速相关效果，数据恢复后自动重评。 |
+
+在程序窗口处于前台时，按 **R** 手动重新标定 DR2 的悬挂和轮速。按 **D** 在程序目录保存最近五秒的 `feedback-*.json`，用于定位手感异常。摘要包含相对时间、车速、挡位、踏板、轮速状态、反馈事件及输出状态，不保存原始遥测包和设备标识，也不会自动上传。退出按 **Ctrl+C**。
+
 ## 调整手感
 
 默认使用 **B 模式**。如果只是觉得刹车太硬，可以单独调低扳机力度，保留握把的撞击感。下面以 DiRT Rally 2.0 为例。
@@ -101,11 +127,11 @@ My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml
 
 **测试能震，进游戏没反应？**
 
-先看程序窗口里的挡位和转速。DR2 一直收不到数据时，确认启动参数是 `--game dr2`，再检查 XML 和 20777 端口。可以先关掉 SimHub 等同样接收遥测的工具。WRC 7/9 则先用 `--find-game` 检查补丁。
+先看程序窗口里的挡位和转速。DR2 一直收不到数据时，确认启动参数是 `--game dr2`，再检查 XML 和 20777 端口。使用 SimHub 时先核对上面的转发方向和端口。WRC 7/9 则先用 `--find-game` 检查补丁。
 
 **路面一直有震感，撞车却没感觉？**
 
-看窗口里的撞击次数有没有增加。如果没有，把游戏、车型、碰撞前车速和撞的是墙还是路肩记下来，连同版本号一起[提交反馈](https://github.com/Lyx20010228/rally-dualsense/issues)。如果次数增加了，试一下 `crash_demo.bat`，说说 A、B、C 哪种更明显。
+看窗口里的撞击次数有没有增加。发生异常后可在五秒内按 D 导出摘要。如果没有增加，把游戏、车型、碰撞前车速和撞的是墙还是路肩记下来，连同版本号一起[提交反馈](https://github.com/Lyx20010228/rally-dualsense/issues)。如果次数增加了，试一下 `crash_demo.bat`，说说 A、B、C 哪种更明显。
 
 **下载后找不到 BAT 文件？**
 
@@ -117,7 +143,7 @@ My Games\DiRT Rally 2.0\hardwaresettings\hardware_settings_config.xml
 在 Windows 上用 Python 3.12 测试。进入仓库目录后执行以下命令。
 
 ```powershell
-python -m pip install pydualsense hidapi soundcard numpy
+python -m pip install pydualsense hidapi hidapi-usb soundcard numpy
 python run.py --game dr2
 ```
 
@@ -125,8 +151,11 @@ python run.py --game dr2
 
 ```powershell
 python -m unittest discover
-python run.py --dry-run 8
+python run.py --game dr2 --dry-run 8
+python run.py --game wrc9 --dry-run 8
 ```
+
+DR2 演练逐包生成和解析 264 字节模拟数据。WRC 7/9 使用 96 字节模拟帧。演练不占用 UDP 端口，不连接手柄。
 
 打包后得到 `dist\Rally-DualSense.exe`。
 
@@ -135,7 +164,7 @@ python -m pip install pyinstaller
 .\build_exe.bat
 ```
 
-其他命令行参数见 `python run.py --help`。
+运行 `python run.py --version` 或 `.\Rally-DualSense.exe --version` 核对版本。其他命令行参数见 `--help`。
 
 </details>
 
@@ -143,9 +172,10 @@ python -m pip install pyinstaller
 <summary>遥测和震动是怎么对应的</summary>
 
 - DR2 从 UDP 读取油门和刹车开度。WRC 7/9 从共享内存读取车辆状态，踏板行程直接读取手柄的 R2 和 L2。
-- 引擎震动跟随转速。左前轮和左后轮的悬挂变化控制左握把，右侧同理。轮速数据不可靠时会停用依赖轮速的打滑和抱死提示。
-- R2 在轮胎开始失去抓地力时逐渐变轻，确定打滑后改为轻脉冲。恢复抓地后阻力平滑回升。L2 在接近抱死时略微变松，抱死后以 15 Hz 抓放。刹车开度可读时，松开刹车就停止 ABS 提示。
-- 撞击主要看车速是否突然下降，横纵向加速度和悬挂突变也能触发。B、C 模式下，轻擦很快收尾，60 毫秒内紧接着的重击会增强当前反馈。满强度时保持 90 毫秒，再用 240 毫秒衰减。持续挤压不会反复触发同一次撞击。遥测中断达到半秒后，恢复的第一帧只用来重建基准。
+- 路面层根据左右轮悬挂位移的连续变化合成纹理。平整路更安静，颠簸时会增加颗粒感。程序通过轮端活动、车速和加速度估计路面、落地与侧擦，游戏并未直接报告这些事件的标签。
+- 两种游戏共享低速空转与轮速比的过渡区。R2 预警时减阻，确认打滑时脉冲。L2 在临近抱死时变轻，随后以 15 Hz 抓放，释放时保留部分支撑，接近停车时逐渐淡出。能读到刹车开度时，松开刹车立即停止提示。这里的 ABS 是根据轮速推算的触觉提示。
+- 撞击主要看车速骤降、横纵向加速度和剧烈悬挂变化。DR2 标定切换时各轮独立重建基线。B、C 模式下，60 毫秒内的后续强峰可以加重当前反馈。轻擦之后突然撞墙，冷却期内仍可触发独立重击。
+- 换挡事件由握把和扳机共用。断流达到 250 毫秒后释放扳机，恢复首包不补发换挡。达到半秒后恢复时，握把会重建速度和悬挂基线。
 - 扳机走 HID。握把波形以 3 kHz 合成，再插值到 48 kHz，送往 USB 音频设备的第 3、4 声道。第 1、2 声道保持静音。
 
 更多细节见[技术记录](https://github.com/Lyx20010228/rally-dualsense/blob/main/docs/技术记录.md)。

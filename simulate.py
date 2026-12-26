@@ -40,8 +40,6 @@ LOCK_RELIEF        = 0.24    # 抱死前先轻微松动，留出与 ABS 的反�
 # ---- gear-shift burst ----
 SHIFT_FREQ         = 10
 SHIFT_AMP          = 255
-SHIFT_SCALE_FLOOR  = 0.55  # 换挡力度的缩放下限：换挡是离散事件，必须明显高于常态阻力，
-                           # 但不该固定满幅——扳机整体降力度后，255 会变成「猛顶」
 SHIFT_MS           = 140.0   # 换挡脉冲时长：DR2 一次换挡动作约 200ms，100ms 只盖到一半
 SHIFT_HOLD_MS      = 40.0    # 保留第一下，剩余时间平滑松开
 
@@ -66,7 +64,7 @@ SLIP_AMP           = 16
 # 参照 GT7 的做法：不是恒定震，而是抓—放—抓—放的节律，让手上读出"抓地力边界"。
 ABS_HZ             = 15      # 每秒抓放次数（真车 ABS 约 10~15 Hz）
 ABS_DUTY           = 0.45    # "抓"的占空比
-ABS_RELEASE_RATIO  = 0.12    # "放"的那一瞬只剩这个比例的阻力
+ABS_RELEASE_RATIO  = 0.30    # 放开时保留支撑，降低手指突然陷入的幅度
 BRAKE_DEADZONE     = 20      # 刹车字节死区
 # 可读到刹车开度时始终要求踩下。此开关只控制信号缺失时是否禁用 ABS。
 ABS_REQUIRES_BRAKE = False
@@ -158,13 +156,15 @@ def _scale_force(force):
 def effect_for_r2(state, accel, rpm_ratio, now):
     """Return (mode, p0, scaled force byte, tag) for the throttle trigger."""
     mode, p0, force, tag = _raw_effect_for_r2(state, accel, rpm_ratio, now)
-    if tag == "SHIFT":
-        # 换挡是唯一必须压过一切的反馈，所以给缩放设下限，但不固定满幅。
-        # 固定 255 的代价在 v0.2.3 显形了：扳机整体降到 0.50 后，换挡仍是满刹
-        # （40）的六倍多，手上感觉是「猛顶」而不是「咔一下」。
-        # 完全跟着缩放又会弱到被常态阻力盖掉，因此取 max(缩放, SHIFT_SCALE_FLOOR)。
-        eff = int(force * max(TRIGGER_FORCE_SCALE, SHIFT_SCALE_FLOOR))
-        return mode, p0, max(0, min(255, eff)), tag
+    if tag == "THROTTLE":
+        # 在最终量化之后扣除减阻量，避免轻油门的小幅预警全部被取整吞掉。
+        normal = _scale_force(force)
+        level = getattr(state, "slip_level", 0.0)
+        relief = round(normal * SLIP_RELIEF * level)
+        if level >= 0.20:
+            relief = max(1, relief)
+        return mode, p0, max(0, normal - relief), tag
+    # 换挡也跟随已有全局倍率，低倍率不再被强行抬到 55%。
     return mode, p0, _scale_force(force), tag
 
 
@@ -191,7 +191,6 @@ def _raw_effect_for_r2(state, accel, rpm_ratio, now):
         state.rev_until = now + REV_HOLD_MS / 1000.0
     if now < state.rev_until:
         return MODE_VIBRATE, REV_FREQ, REV_AMP, "REDLINE"
-    force *= 1.0 - SLIP_RELIEF * getattr(state, "slip_level", 0.0)
     return MODE_RIGID, 0, force, "THROTTLE"
 
 
@@ -212,7 +211,8 @@ def effect_for_l2(state, brake, now):
         if pulse_high(_pulse_time(now, start, ABS_HZ), ABS_HZ, ABS_DUTY):
             tag = "ABS"
         else:
-            force = max(2.0, force * ABS_RELEASE_RATIO)
+            depth = getattr(state, "lock_weight", 1.0)
+            force *= 1.0 - depth * (1.0 - ABS_RELEASE_RATIO)
             tag = "ABS_REL"
     elif pressed:
         force *= 1.0 - LOCK_RELIEF * getattr(state, "lock_level", 0.0)
