@@ -128,7 +128,7 @@ def wheel_states(speed_ms, wheels_ms):
     return lock, slip
 
 
-def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
+def to_signals(frame, pedal=0, brake=None, g_lon_flip=True):
     """Frame + 手柄踏板 → 手感层用的信号字典（纯函数）。
 
     pedal / brake：DualSense 的 R2 / L2 原始值 0..255，直接就是 simulate.py
@@ -167,7 +167,8 @@ def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
         "rpm_scale": scale,
         # 踏板：来自手柄硬件，不是遥测
         "pedal": int(max(0, min(255, pedal))),
-        "brake": int(max(0, min(255, brake))),
+        "brake": int(max(0, min(255, brake or 0))),
+        "brake_valid": brake is not None,
         # 动态
         "speed_kmh": speed_ms * 3.6,
         "g_lat": ax / G,
@@ -224,6 +225,22 @@ class ShiftDetector(object):
 
 # ------------------------------------------------------------------ 手感层胶水
 
+SLIP_WARNING_RATIO = 1.22
+LOCK_WARNING_RATIO = 0.85
+GRIP_HOLD_LEVEL = 0.8  # 进入脉冲后退回预警区的八成才退出，避免门槛抖动重启节拍
+GRIP_RECOVERY_S = 0.045
+TRIGGER_TIMEOUT_S = 0.25
+
+
+def _grip_level(previous, target, decay):
+    """失去抓地立即提示；恢复时按真实时间衰减，满幅约 150 ms 后归零。"""
+    target = max(0.0, min(1.0, target))
+    if target >= previous:
+        return target
+    level = target + (previous - target) * decay
+    return 0.0 if target == 0.0 and level < 0.04 else level
+
+
 class TelemetryState(object):
     """顶掉 simulate.py 里 Engine 的替身：属性名与 Engine 保持一致
     （shift_until / rev_until），所以 effect_for_r2() 一行都不用改。
@@ -236,26 +253,61 @@ class TelemetryState(object):
     """
 
     def __init__(self, shift_ms=100.0):
+        self.shift_ms = shift_ms
+        self.shift_count = 0
+        self._reset()
+
+    def _reset(self):
+        self._last_t = None
         self.shift_until = 0.0
         self.rev_until = 0.0
-        self.shift_ms = shift_ms
         self.detector = ShiftDetector()
-        self.shift_count = 0
         self.last_shift_gear = None
-        # 供 simulate.effect_for_r2 / effect_for_l2 读取：
-        # 打滑 → 右扳机撤阻；抱死 → 左扳机切 ABS 节律
-        self.slip = False
-        self.lock = False
+        self.brake_valid = False
+        self._clear_grip()
+
+    def _clear_grip(self):
+        self.slip = self.lock = False
+        self.slip_since = self.lock_since = None
+        self.slip_level = self.lock_level = 0.0
+
+    def _update_grip(self, sig, now, dt):
+        wheels = sig.get("wheel_speed") or ()
+        if not sig.get("wheel_valid", True) or any(
+                w is None or not math.isfinite(w) for w in wheels):
+            self._clear_grip()
+            return
+
+        # 两种游戏均提供角速度。最快轮判断空转，最慢轮判断趋近抱死。
+        slip = lock = 0.0
+        speed = sig.get("speed_kmh", 0.0) / 3.6
+        if wheels and speed >= MOTION_MIN_MS:
+            scale = WHEEL_RADIUS_M / speed
+            slip = (max(wheels) * scale - SLIP_WARNING_RATIO) / (SLIP_RATIO - SLIP_WARNING_RATIO)
+            lock = (LOCK_WARNING_RATIO - min(wheels) * scale) / (LOCK_WARNING_RATIO - LOCK_RATIO)
+        # 进入由适配器确认，退出用未平滑的实时值。低速空转和仅有标记的旧信号仍可用。
+        self.slip = bool(sig.get("slip_any")) or (self.slip and slip >= GRIP_HOLD_LEVEL)
+        self.lock = bool(sig.get("lock_any")) or (self.lock and lock >= GRIP_HOLD_LEVEL)
+        if not self.slip or self.slip_since is None:
+            self.slip_since = now if self.slip else None
+        if not self.lock or self.lock_since is None:
+            self.lock_since = now if self.lock else None
+        decay = math.exp(-dt / GRIP_RECOVERY_S)
+        self.slip_level = _grip_level(self.slip_level, 1.0 if self.slip else slip, decay)
+        self.lock_level = _grip_level(self.lock_level, 1.0 if self.lock else lock, decay)
 
     def update(self, sig, now):
         """喂一帧信号，返回与 Engine.update() 同形状的 (pedal, rpm, rpm_ratio)。"""
         if sig is None:
-            self.slip = False
-            self.lock = False
+            self._reset()
             return 0, 0, 0.0
-        valid = sig.get("wheel_valid", True)
-        self.slip = valid and bool(sig.get("slip_any"))
-        self.lock = valid and bool(sig.get("lock_any"))
+        dt = 0.0 if self._last_t is None else now - self._last_t
+        if dt < 0.0 or dt >= TRIGGER_TIMEOUT_S:
+            self._reset()
+            dt = 0.0
+        self._last_t = now
+        self.brake_valid = bool(sig.get("brake_valid", False))
+        self._update_grip(sig, now, dt)
         if self.detector.update(sig["gear"], now):
             self.shift_until = now + self.shift_ms / 1000.0
             self.shift_count += 1

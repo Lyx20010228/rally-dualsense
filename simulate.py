@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DualSense R2 throttle-feel prototype (WRC-style). No game required.
+"""DualSense 自适应扳机。run.py 接入遥测，单独运行时使用模拟引擎。
 
 Feel parameters and the effect-priority chain are taken from the reference
 implementation HamzaYslmn/Forza-Horizon-DualSense-Python
@@ -11,14 +11,12 @@ R2 effect priority, loudest wins:
     1. gear-shift burst   - one-shot on every shift
     2. wheel slip         - resistance withdrawn, only weak pulses left
     3. rev-limiter buzz   - rpm/max_rpm above REV_RATIO
-    4. throttle resistance- rigid ramp, r**THROTTLE_CURVE
+    4. throttle resistance- progressive pedal curve with grip feedback
 L2:
     brake resistance ramps with pedal travel (18 -> 80)
     wheel lock -> ABS catch-and-release at ABS_HZ (GT7-style), not a constant buzz
 
-Because there is no telemetry yet, a small engine simulator generates the
-throttle byte, rpm and gear. Swap that for real telemetry later; the effect
-logic above does not change.
+力度曲线在缩放成 HID 字节之前计算。预警与抓地恢复由 TelemetryState 驱动。
 """
 import os, sys, time
 from pydualsense import pydualsense, TriggerModes
@@ -29,13 +27,15 @@ TRIGGER_FORCE_SCALE = 0.70
 ACCEL_DEADZONE     = 50      # ignore pedal byte below this
 THROTTLE_BASELINE  = 1       # force at deadzone exit
 THROTTLE_MAX_FORCE = 8       # force just before the end wall
-THROTTLE_CURVE     = 5.0     # exponent: barely any feel early, firm near the end
+THROTTLE_CURVE     = 1.4     # 默认 70% 量化后，半油门 2、四分之三 3、到底 5
+SLIP_RELIEF        = 0.60    # 滑移到达门槛时，连续阻力退到约四成
 WALL_AT            = 250     # byte treated as full throttle
 
 # ---- L2 brake resistance ----
 BRAKE_BASELINE     = 18
 BRAKE_MAX_FORCE    = 80
-BRAKE_CURVE        = 5.0
+BRAKE_CURVE        = 2.2     # 前段轻，保留后段加压空间
+LOCK_RELIEF        = 0.24    # 抱死前先轻微松动，留出与 ABS 的反差
 
 # ---- gear-shift burst ----
 SHIFT_FREQ         = 10
@@ -43,6 +43,7 @@ SHIFT_AMP          = 255
 SHIFT_SCALE_FLOOR  = 0.55  # 换挡力度的缩放下限：换挡是离散事件，必须明显高于常态阻力，
                            # 但不该固定满幅——扳机整体降力度后，255 会变成「猛顶」
 SHIFT_MS           = 140.0   # 换挡脉冲时长：DR2 一次换挡动作约 200ms，100ms 只盖到一半
+SHIFT_HOLD_MS      = 40.0    # 保留第一下，剩余时间平滑松开
 
 # ---- rev-limiter buzz ----
 REV_RATIO          = 0.93    # fraction of max rpm that fires the buzz
@@ -67,8 +68,7 @@ ABS_HZ             = 15      # 每秒抓放次数（真车 ABS 约 10~15 Hz）
 ABS_DUTY           = 0.45    # "抓"的占空比
 ABS_RELEASE_RATIO  = 0.12    # "放"的那一瞬只剩这个比例的阻力
 BRAKE_DEADZONE     = 20      # 刹车字节死区
-# 96 字节遥测帧里没有踏板通道，to_signals() 给的 brake 恒为 0（真值要读手柄 pad.state.L2）。
-# 所以默认不拿 brake 当门：只看 lock，否则 ABS 永远进不去。
+# 可读到刹车开度时始终要求踩下。此开关只控制信号缺失时是否禁用 ABS。
 ABS_REQUIRES_BRAKE = False
 
 # ---- engine simulator (placeholder for real telemetry) ----
@@ -98,15 +98,22 @@ def pulse_high(now, hz, duty):
     抱死与打滑都靠它把恒定值变成一阵阵的节律——手上读得出边界，
     而不是一团糊住的持续震动。60 Hz 下发报告足够表现 15 Hz。
     """
-    period = 1.0 / hz
-    return (now % period) < period * duty
+    # 消除大单调时钟相减在整周期边界产生的浮点误差。
+    return (now * hz + 1e-8) % 1.0 < duty
 
 
-def slip_effect(now):
+def _pulse_time(now, start, hz):
+    """从失去抓地的那一刻先松手，短暂抱死也能感受到。兼容没有起始时间的模拟器。"""
+    return now if start is None else now - start + 0.5 / hz
+
+
+def slip_effect(now, pedal_force=THROTTLE_MAX_FORCE):
     """打滑：阻力撤掉，只留低阻力脉冲（或低幅度震动，看 SLIP_STYLE）。"""
     if SLIP_STYLE == "vibrate":
         return MODE_VIBRATE, SLIP_FREQ, SLIP_AMP, "SLIP"
-    force = SLIP_PULSE_FORCE if pulse_high(now, SLIP_PULSE_HZ, SLIP_PULSE_DUTY) else 0
+    # 小油门打滑时也只能减阻，避免轮子空转反而更顶手。
+    ceiling = min(SLIP_PULSE_FORCE, pedal_force * 0.75)
+    force = ceiling if pulse_high(now, SLIP_PULSE_HZ, SLIP_PULSE_DUTY) else 0
     return MODE_RIGID, 0, force, "SLIP"
 
 
@@ -168,16 +175,23 @@ def _raw_effect_for_r2(state, accel, rpm_ratio, now):
     （wrc_telemetry.TelemetryState 会带，模拟器的 Engine 没有则视为不打滑）。
     """
     if now < state.shift_until:
-        return MODE_VIBRATE, SHIFT_FREQ, SHIFT_AMP, "SHIFT"
+        state.rev_until = 0.0
+        duration = getattr(state, "shift_ms", SHIFT_MS)
+        release = max(1.0, duration - SHIFT_HOLD_MS)
+        remaining = min(1.0, (state.shift_until - now) * 1000.0 / release)
+        envelope = remaining * remaining * (3.0 - 2.0 * remaining)
+        return MODE_VIBRATE, SHIFT_FREQ, SHIFT_AMP * envelope, "SHIFT"
+    force = ramp(accel, ACCEL_DEADZONE, THROTTLE_BASELINE,
+                 THROTTLE_MAX_FORCE, THROTTLE_CURVE, WALL_AT)
     if getattr(state, "slip", False):
-        # 打滑：油门阻力全撤，只留低阻力脉冲——让手上立刻知道后轮在空转
-        return slip_effect(now)
+        state.rev_until = 0.0
+        start = getattr(state, "slip_since", None)
+        return slip_effect(_pulse_time(now, start, SLIP_PULSE_HZ), force)
     if rpm_ratio > REV_RATIO:
         state.rev_until = now + REV_HOLD_MS / 1000.0
     if now < state.rev_until:
         return MODE_VIBRATE, REV_FREQ, REV_AMP, "REDLINE"
-    force = ramp(accel, ACCEL_DEADZONE, THROTTLE_BASELINE,
-                 THROTTLE_MAX_FORCE, THROTTLE_CURVE, WALL_AT)
+    force *= 1.0 - SLIP_RELIEF * getattr(state, "slip_level", 0.0)
     return MODE_RIGID, 0, force, "THROTTLE"
 
 
@@ -191,13 +205,17 @@ def effect_for_l2(state, brake, now):
     force = ramp(brake, BRAKE_DEADZONE, BRAKE_BASELINE,
                  BRAKE_MAX_FORCE, BRAKE_CURVE, WALL_AT)
     tag = "BRAKE"
-    if getattr(state, "lock", False) and (brake >= BRAKE_DEADZONE
-                                          or not ABS_REQUIRES_BRAKE):
-        if pulse_high(now, ABS_HZ, ABS_DUTY):
+    pressed = brake >= BRAKE_DEADZONE
+    fallback = not getattr(state, "brake_valid", False) and not ABS_REQUIRES_BRAKE
+    if getattr(state, "lock", False) and (pressed or fallback):
+        start = getattr(state, "lock_since", None)
+        if pulse_high(_pulse_time(now, start, ABS_HZ), ABS_HZ, ABS_DUTY):
             tag = "ABS"
         else:
             force = max(2.0, force * ABS_RELEASE_RATIO)
             tag = "ABS_REL"
+    elif pressed:
+        force *= 1.0 - LOCK_RELIEF * getattr(state, "lock_level", 0.0)
     return MODE_RIGID, 0, _scale_force(force), tag
 
 
@@ -247,7 +265,8 @@ def main():
 
             # L2：模拟器没有刹车输入，brake 取手柄实值则直接接上；
             # 没有手柄读值时喂 0，表现与原来"恒定轻阻力"一致。
-            brake = int(getattr(getattr(pad, "state", None), "L2", 0) or 0)
+            inputs = getattr(pad, "state", None)
+            brake = int(getattr(inputs, "L2_value", getattr(inputs, "L2", 0)) or 0)
             mode_l, p0_l, p1_l, tag_l = effect_for_l2(eng, brake, t)
             apply_effect(pad.triggerL, mode_l, p0_l, p1_l)
 

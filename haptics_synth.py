@@ -7,15 +7,15 @@
 
 数据源：wrc_telemetry.to_signals() 的字典（rpm / rpm_ratio / susp[4] /
 wheel_speed[4] / slip / lock / gear / pedal / speed_kmh）。60 Hz 遥测，
-音频在 3 kHz 生成后 ×16 线性插值到 48 kHz —— 所有内容都在 400 Hz 以下，
-3 kHz 生成率绰绰有余，还省 CPU（纯 Python，不需要 numpy）。
+音频在 3 kHz 生成后 ×16 流式三次插值到 48 kHz（合成部分只用标准库）。
 
-五个声音层：
+六个声音层：
     引擎  ：f0 = rpm/60 × (缸数/2)，4 缸四冲程 3000 rpm → 100 Hz。叠加谐波。
     路面  ：白噪 → 150 Hz 低通，幅度由悬挂行程变化率驱动。糙路才响。
     打滑  ：摩擦噪声，幅度由「轮速 − 车速」超出量驱动。
-    冲击  ：悬挂突变 / 垂直 G 突变 → 一次性衰减脉冲（落地、撞墙）。
-    换挡  ：挡位跳变 → 短促咔哒（三连脉冲）。
+    冲击  ：悬挂变化率越过门槛 → 分侧的短脉冲。
+    撞击  ：横纵 G、速度骤降或剧烈悬挂冲程 → 短起音和低频主体。
+    换挡  ：挡位跳变 → 短促咔哒。
 
 左右分工：引擎居中；路面/打滑/冲击按左右轮悬挂活跃度分侧——哪边压到碎石哪边震。
 
@@ -68,6 +68,8 @@ STATUS = {"crashes": 0, "peak_g": 0.0, "peak_dv": 0.0}
 # 触发阈值
 SUSP_ACT_IMPACT = 3.0    # 悬挂变化率（1/秒）超过此值算一次冲击（待真机标定）
 IMPACT_REFRACTORY = 0.12  # 冲击不应期（秒）：一回冲击只算一次，否则变成持续振动
+CONTACT_RELEASE_RATIO = 0.80  # 退到门槛的八成以下，才把下一次越线视为新事件
+IMPACT_RATE_SPAN = 9.0       # 常见悬挂速率约 6~15/s，普通颠簸只占部分行程
 SLIP_EXCESS_MS = 2.5     # 轮速超车速多少 m/s 算打滑
 
 # 撞击（撞墙/撞树）：横向或纵向大 G、或速度骤降，任一命中即算一次撞击
@@ -78,6 +80,8 @@ CRASH_DV_MIN = 60.0      # 真撞实测 184~573 m/s²，常态行驶 <=14，下�
 CRASH_DV_RATIO = 2.0     # 普通速度骤降必须明显高于近期平均减速
 CRASH_DV_HARD = 120.0    # 猛烈骤降直接判撞，不走比值门槛
 CRASH_REFRACTORY = 0.45  # 撞击不应期（秒）
+CRASH_MERGE_S = 0.060   # 前几帧的更大峰值属于同一记撞击
+CRASH_RISE_S = 0.003    # 已起振时平滑跟进更强的峰值
 CRASH_SUSP_RATE = 30.0   # 真机实测：撞车瞬间悬挂变化率反而是 0，正常颠簸 6~15，故把兜底抬到基本不触发
 CRASH_STRENGTH_MIN = 0.25
 CRASH_STRENGTH_K = 0.8
@@ -85,6 +89,8 @@ W_CRASH = 2.20           # 撞击层权重：短震也要明显压过常态
 # 撞击音色：低频体给「重」、高频瞬态给「硬」。系数集中在这里，
 # 实现与测试共用同一组定义——否则每调一次音色就得同步改一遍断言。
 CRASH_MODES = ("strong", "reverse", "classic")
+CRASH_LEVEL_EXP = 0.70  # 保留轻撞辨识度，拉开中重撞的差距
+CRASH_BODY_GAIN = 0.88  # 默认增益下为高频起音留出余量
 CRASH_HOLD = 0.090     # 满强度保持 90 ms，较轻碰撞缩短
 CRASH_RELEASE = 0.240  # 半余弦释放，末端平滑归零
 CRASH_LOW_HZ = 75.0      # 低频体频率
@@ -103,7 +109,7 @@ CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越�
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "2026-12-13-impact"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "2026-12-27-grip"    # 构建标记：启动时打印，用来确认跑的是哪个版本
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 def engine_frequency(f0):
@@ -149,6 +155,33 @@ class OnePole(object):
 
 def smooth(cur, target, coeff):
     return cur + (target - cur) * coeff
+
+
+class ContactGate:
+    """带迟滞的越线检测。持续挤压时，冷却期结束也不重复点火。"""
+
+    def __init__(self):
+        self.armed = True
+        self.onset = -math.inf
+
+    def sample(self, score, now, since):
+        """只接纳本次接触的通道，避免持续横向负载抬高新纵向撞击的力度。"""
+        if score < CONTACT_RELEASE_RATIO:
+            self.armed = True
+        if self.armed and score >= 1.0:
+            self.onset = now
+            self.armed = False
+        return score if self.onset >= since and score >= 1.0 else 0.0
+
+
+def contact_balance(activity, max_cut):
+    """只在悬挂明显偏向单侧时衰减另一侧，保留车身传到对侧的震感。"""
+    left, right = activity
+    if max(activity) <= SUSP_ACT_IMPACT:
+        return 1.0, 1.0
+    bias = (left - right) / (left + right)
+    cut = max_cut * max(0.0, (abs(bias) - 0.4) / 0.6)
+    return (1.0, 1.0 - cut) if bias > 0 else (1.0 - cut, 1.0)
 
 
 def _soft(x, limit, knee):
@@ -235,6 +268,9 @@ class HapticSynth(object):
         self.crash_left = self.crash_right = 1.0
         self.crash_age = 0
         self.crash_level = 0.0
+        self.crash_target = 0.0
+        self.crash_strength = 0.0
+        self.crash_rise = 1.0 - math.exp(-1.0 / (CRASH_RISE_S * fs))
         self.peak_sink = peak_sink
         # smoothing 是 3 kHz 上逐样本一阶系数：0.02 ≈ 16 ms 时间常数，
         # 正好跟一帧 60 Hz 遥测对齐；给太大会有台阶声，给太慢手感会拖。
@@ -257,7 +293,8 @@ class HapticSynth(object):
         self.t_engine = 0.0
         self.t_road = [0.0, 0.0]
         self.t_slip = 0.0
-        self.t_impact = 0.0       # 冲击是脉冲，直接置 1，内部衰减
+        self.t_impact = 0.0
+        self.impact_left = self.impact_right = 1.0
         self.t_shift = 0.0
 
         # 当前包络
@@ -286,6 +323,11 @@ class HapticSynth(object):
         self._imp_phase = 0.0
         self._shf_phase = 0.0
         self.last_impact_t = -1e9     # 冲击不应期，防止一帧一触发变成持续振动
+        self.bump_gate = ContactGate()
+        self.lat_gate = ContactGate()
+        self.lon_gate = ContactGate()
+        self.susp_gate = ContactGate()
+        self.dv_gate = ContactGate()
 
         # 统计（自检与单测用）
         self.n_impacts = 0
@@ -354,6 +396,9 @@ class HapticSynth(object):
             self.speed_prev = self.susp_prev = None
             self.dv_hist.clear()
             self.t_road = [0.0, 0.0]
+            for gate in (self.bump_gate, self.lat_gate, self.lon_gate, self.susp_gate, self.dv_gate):
+                gate.armed = True
+                gate.onset = -math.inf
             if dt <= 0:
                 self.last_crash_t = self.last_impact_t = -1e9
         self._skip_crash = False
@@ -382,10 +427,6 @@ class HapticSynth(object):
                 # 小幅行程保留原斜率，重颠簸平滑逼近上限。
                 x = act[i] * 0.55 / 1.6
                 self.t_road[i] = 1.6 * x / math.hypot(1.0, x) * speed_gate
-            if max(act) > SUSP_ACT_IMPACT and (now - self.last_impact_t) >= IMPACT_REFRACTORY:
-                self.t_impact = 1.0
-                self.last_impact_t = now
-                self.n_impacts += 1
         self.susp_prev = list(susp)
 
         # 打滑：轮速 − 车速 的超出量
@@ -395,61 +436,9 @@ class HapticSynth(object):
                 excess = max(excess, w * WHEEL_RADIUS_M - speed)
         self.t_slip = 0.0 if excess <= SLIP_EXCESS_MS else min(1.0, (excess - SLIP_EXCESS_MS) / 6.0)
 
-        # 撞墙/撞树：横向或纵向大 G、速度骤降，任一命中即触发一次强振动。
-        # 三项取最大值当强度，超过 1 就触发；同时记录观测峰值供标定。
-        g_lat = abs(float(sig.get("g_lat") or 0.0))
-        g_lon = abs(float(sig.get("g_lon") or 0.0))
-        g_sum = math.sqrt(g_lat * g_lat + g_lon * g_lon)
-        if g_sum > self.peak_g:
-            self.peak_g = g_sum
-        susp_peak = max(act)
-        score = max(g_lat / CRASH_G_LAT, g_lon / CRASH_G_LON)
-
-        # 同一帧取最强通道，避免悬挂先触发冷却而掩盖更强的撞击。
-        if susp_peak > CRASH_SUSP_RATE:
-            score = max(score, susp_peak / CRASH_SUSP_RATE)
-
-        # 判撞主通道：**单帧冲击 vs 近期平均减速**。
-        # 绝对 G 阈值不可靠——遥测的加速度字段量纲/是否有值都待确认，
-        # 而速度是实打实的。重刹车是持续减速（单帧 ≈ 平均），撞墙是一帧之内速度被打掉
-        # （单帧 >> 平均），比值能把两者分开，且完全不依赖加速度的量纲。
-        if self.speed_prev is not None and dt > 1e-4:
-            dv = (self.speed_prev - speed) / dt      # 减速为正
-            if dv > self.peak_dv:
-                self.peak_dv = dv
-            if dv >= CRASH_DV_MIN * 0.5:
-                self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed, now)
-            base = self.dv_avg()
-            if ((dv >= CRASH_DV_HARD or (dv >= CRASH_DV_MIN and dv >= CRASH_DV_RATIO * base))
-                    and (now - self.last_crash_t) >= CRASH_REFRACTORY):
-                score = max(score, dv / CRASH_DV_MIN)
-                self._log_peak("CRASH", dv, g_lat, g_lon, susp_peak, speed, now)
-            self.dv_hist.append(dv)
-            if len(self.dv_hist) > 6:
-                self.dv_hist.pop(0)
+        if not reset:
+            self._update_contact(sig, speed, act, now, dt)
         self.speed_prev = speed
-
-        if not reset and score >= 1.0 and (now - self.last_crash_t) >= CRASH_REFRACTORY:
-            if susp_peak > CRASH_SUSP_RATE:
-                self._log_peak("SUSP", 0.0, g_lat, g_lon, susp_peak, speed, now)
-            # 悬挂只提供方向线索。单侧明显占优时略收另一侧，正撞保留双手力度。
-            self.crash_left = self.crash_right = 1.0
-            if self.crash_mode != "classic" and susp_peak > SUSP_ACT_IMPACT:
-                bias = (act[0] - act[1]) / (act[0] + act[1])
-                attenuation = 0.30 * max(0.0, (abs(bias) - 0.4) / 0.6)
-                if bias > 0:
-                    self.crash_right -= attenuation
-                else:
-                    self.crash_left -= attenuation
-            compression = 1.0 - math.exp(-CRASH_STRENGTH_K * (score - 1.0))
-            self.t_crash = CRASH_STRENGTH_MIN + (1.0 - CRASH_STRENGTH_MIN) * compression
-            self.last_crash_t = now
-            self.n_crashes += 1
-            # 撞上同时补一记 55 Hz 冲击，让触感有「硬物」层
-            if (now - self.last_impact_t) >= IMPACT_REFRACTORY:
-                self.t_impact = min(1.0, self.t_crash)
-                self.last_impact_t = now
-                self.n_impacts += 1
 
         # 实时模式消费已确认的换挡，离线回放使用相同的去抖规则。
         if shifted is None and sig.get("gear") is not None:
@@ -460,6 +449,70 @@ class HapticSynth(object):
             self.n_shifts += 1
 
         self.g_lon = float(sig.get("g_lon") or 0.0)
+
+    def _update_contact(self, sig, speed, act, now, dt):
+        """每次接触立即起振，同一碰撞的后续遥测只允许增强。"""
+        g_lat = abs(float(sig.get("g_lat") or 0.0))
+        g_lon = abs(float(sig.get("g_lon") or 0.0))
+        self.peak_g = max(self.peak_g, math.hypot(g_lat, g_lon))
+        susp_peak = max(act)
+        dv = dv_score = 0.0
+        # 重刹车是持续减速。普通骤降需明显高于近期基线，大幅骤降直接通过。
+        if self.speed_prev is not None and dt > 1e-4:
+            dv = (self.speed_prev - speed) / dt
+            self.peak_dv = max(self.peak_dv, dv)
+            if dv >= CRASH_DV_MIN * 0.5:
+                self._log_peak("dv", dv, g_lat, g_lon, susp_peak, speed, now)
+            if dv >= CRASH_DV_HARD or dv >= CRASH_DV_RATIO * self.dv_avg():
+                dv_score = dv / CRASH_DV_MIN
+            self.dv_hist.append(dv)
+            if len(self.dv_hist) > 6:
+                self.dv_hist.pop(0)
+
+        # 各通道必须逐帧推进，持续横向挤压不应挡住一次新的速度骤降。
+        age = now - self.last_crash_t
+        since = self.last_crash_t if age <= CRASH_MERGE_S else now
+        bump = self.bump_gate.sample(susp_peak / SUSP_ACT_IMPACT, now, now)
+        susp_score = self.susp_gate.sample(susp_peak / CRASH_SUSP_RATE, now, since)
+        score = max(susp_score, self.lat_gate.sample(g_lat / CRASH_G_LAT, now, since),
+                    self.lon_gate.sample(g_lon / CRASH_G_LON, now, since),
+                    self.dv_gate.sample(dv_score, now, since))
+        new_hit = score >= 1.0 and age >= CRASH_REFRACTORY
+        if new_hit or (age <= CRASH_MERGE_S and score >= 1.0):
+            compression = 1.0 - math.exp(-CRASH_STRENGTH_K * (score - 1.0))
+            strength = CRASH_STRENGTH_MIN + (1.0 - CRASH_STRENGTH_MIN) * compression
+            if new_hit:
+                kind = "SUSP" if score == susp_score else "CRASH"
+                self._log_peak(kind, dv, g_lat, g_lon, susp_peak, speed, now)
+                self.last_crash_t = now
+                self.n_crashes += 1
+            if new_hit or strength > self.crash_strength:
+                self._set_collision(strength, act, new_hit)
+
+        # 同帧只发一个 55 Hz 脉冲。越过普通门槛的冲击按悬挂速率渐强。
+        if (new_hit or bump) and now - self.last_impact_t >= IMPACT_REFRACTORY:
+            if new_hit:
+                self.t_impact = self.crash_strength
+                self.impact_left, self.impact_right = self.crash_left, self.crash_right
+            else:
+                self.t_impact = susp_peak / math.hypot(IMPACT_RATE_SPAN, susp_peak)
+                self.impact_left, self.impact_right = contact_balance(act, 0.65)
+            self.last_impact_t = now
+            self.n_impacts += 1
+
+    def _set_collision(self, strength, act, new_hit):
+        if new_hit or self.t_crash > 0:
+            # 尚未渲染的同一批遥测，可以直接替换为最强的一帧。
+            self.t_crash = strength
+            if self.crash_mode != "classic":
+                self.crash_left, self.crash_right = contact_balance(act, 0.30)
+            if not new_hit and self.t_impact:
+                self.t_impact = strength
+                self.impact_left, self.impact_right = self.crash_left, self.crash_right
+        elif self.crash_mode != "classic":
+            # 已起振时保留方向、相位与起振时刻，防止重新点火产生接缝。
+            self.crash_target = strength ** CRASH_LEVEL_EXP
+        self.crash_strength = strength
 
     # ---------------- 波形生成
 
@@ -489,7 +542,7 @@ class HapticSynth(object):
                 if enhanced:
                     # 首次触发从零相位出发。适度抬高较弱撞击，保留力度分级。
                     self._crs_phase = self._crs_hi_phase = 0.0
-                    self.crash_level = math.sqrt(self.t_crash)
+                    self.crash_target = self.crash_level = self.t_crash ** CRASH_LEVEL_EXP
                     self.crash_age = 0
                     self.e_crash = self.e_crash_hi = self.crash_level
                 self.crash_hi_t = CRASH_HI_BOOST_T
@@ -538,9 +591,16 @@ class HapticSynth(object):
                 crs = math.sin(2.0 * math.pi * self._crs_phase) * CRASH_LOW_AMP * self.e_crash
                 if enhanced:
                     # 保持重击的主体，给瞬态留出余量，不靠持续限幅增大震感。
-                    crs *= 0.92
+                    crs *= CRASH_BODY_GAIN
                     self.crash_age += 1
-                    release = (self.crash_age * dt - CRASH_HOLD * self.crash_level) / CRASH_RELEASE
+                    if self.crash_target > self.crash_level:
+                        rise = (self.crash_target - self.crash_level) * self.crash_rise
+                        self.crash_level += rise
+                        self.e_crash_hi += rise
+                        self.e_crash = self.crash_level
+                    # 擦碰缩短主体和尾音；重撞仍为 90 ms 保持 + 240 ms 释放。
+                    duration = CRASH_RELEASE * (0.35 + 0.65 * self.crash_level)
+                    release = (self.crash_age * dt - CRASH_HOLD * self.crash_level) / duration
                     if release >= 1.0:
                         self.e_crash = 0.0
                     elif release > 0.0:
@@ -600,11 +660,13 @@ class HapticSynth(object):
             if shift_duck < 0.2:
                 shift_duck = 0.2
             duck = crash_duck * shift_duck
-            base = ((W_ENGINE * eng + W_IMPACT * imp + W_SLIP * sl * trem) * duck
+            base = ((W_ENGINE * eng + W_SLIP * sl * trem) * duck
                     + W_SHIFT * shf * crash_duck)
             # 仅反转右侧碰撞层，保留引擎、换挡、路面和打滑的原始相位。
-            left = base + self.crash_left * W_CRASH * crs + W_ROAD * road_l * duck
-            right = base + self.crash_sign * self.crash_right * W_CRASH * crs + W_ROAD * road_r * duck
+            left = (base + self.crash_left * W_CRASH * crs
+                    + (W_ROAD * road_l + self.impact_left * W_IMPACT * imp) * duck)
+            right = (base + self.crash_sign * self.crash_right * W_CRASH * crs
+                     + (W_ROAD * road_r + self.impact_right * W_IMPACT * imp) * duck)
             l = self.dc[0].process(left * self.gain * MIX_GAIN)
             r = self.dc[1].process(right * self.gain * MIX_GAIN)
             # 软膝限幅：0.85 以下完全线性，之上平滑压到 ±limit。

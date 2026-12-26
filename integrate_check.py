@@ -73,12 +73,12 @@ import simulate            # noqa: E402
 import wrc_telemetry as wt  # noqa: E402
 
 
-def start_mock():
+def start_mock(name):
     k32 = ctypes.windll.kernel32
     k32.CreateFileMappingW.restype = ctypes.c_void_p
     k32.MapViewOfFile.restype = ctypes.c_void_p
     h = k32.CreateFileMappingW(ctypes.c_void_p(-1), None, 4, 0,
-                               wt.FRAME_SIZE, wt.SHM_NAME)
+                               wt.FRAME_SIZE, name)
     view = k32.MapViewOfFile(h, 0xF001F, 0, 0, 0)
     if not view:
         raise RuntimeError("假补丁创建共享内存失败")
@@ -98,10 +98,12 @@ def start_mock():
 
 def main():
     seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20.0
-    start_mock()
+    # 独立的共享内存，避免测试帧串入正在运行的游戏。
+    name = rf"Local\RallyDualSenseTest-{os.getpid()}"
+    start_mock(name)
     time.sleep(0.3)
 
-    reader = wt.ShmReader()
+    reader = wt.ShmReader(name)
     state = wt.TelemetryState(shift_ms=simulate.SHIFT_MS)
 
     tags = {}
@@ -119,7 +121,7 @@ def main():
         now = time.monotonic() - t0
         # 没有真手柄：用转速比当踏板字节，只为驱动 ramp()，数值本身无意义
         pedal = int(255 * wt.to_signals(frame)["rpm_ratio"])
-        sig = wt.to_signals(frame, pedal=pedal, brake=0)
+        sig = wt.to_signals(frame, pedal=pedal)  # 模拟缺少真手柄踏板的 WRC
         accel, rpm, rpm_ratio = state.update(sig, now)
         mode, p0, p1, tag = simulate.effect_for_r2(state, accel, rpm_ratio, now)
         tags[tag] = tags.get(tag, 0) + 1
@@ -138,9 +140,9 @@ def main():
     print("特效标签分布：%s" % tags)
     print("左扳机标签分布：%s" % l2_tags)
     print("模式分布：%s" % modes)
+    max_force = int(simulate.THROTTLE_MAX_FORCE * simulate.TRIGGER_FORCE_SCALE)
     if forces:
-        print("油门阻力 force 范围：%.1f .. %.1f（应落在 baseline 1 .. max 8）"
-              % (min(forces), max(forces)))
+        print(f"油门阻力字节：{min(forces)} .. {max(forces)}（缩放后范围 0 .. {max_force}）")
     else:
         print("!! 没走到 THROTTLE 分支")
 
@@ -155,8 +157,7 @@ def main():
         print("!! 没触发抱死 ABS 抓放"); ok = False
     if tags.get("REDLINE", 0) == 0:
         print("（红线震动未出现：本轮转速比未越过 %.2f）" % simulate.REV_RATIO)
-    if forces and (min(forces) < simulate.THROTTLE_BASELINE - 0.01
-                   or max(forces) > simulate.THROTTLE_MAX_FORCE + 0.01):
+    if forces and (min(forces) < 0 or max(forces) > max_force):
         print("!! 阻力越界"); ok = False
     if fps < 40:
         print("!! 取数频率过低"); ok = False

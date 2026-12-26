@@ -20,7 +20,7 @@ import wrc_telemetry as wt
 
 HZ = 60
 NO_FRAME_S = 5.0
-NEUTRAL_AFTER_S = 0.25
+NEUTRAL_AFTER_S = wt.TRIGGER_TIMEOUT_S
 
 
 class OfflineTriggerModes(IntFlag):
@@ -78,6 +78,10 @@ def load_outputs():
 
 def calculate(sim, state, sig, now):
     accel, _, ratio = state.update(sig, now)
+    if sim.TRIGGER_FORCE_SCALE == 0:
+        # 显式关闭时使用 Off，连换挡的最低振幅也不下发。
+        off = (sim.TriggerModes.Off, 0, 0, "OFF")
+        return off, off
     return (sim.effect_for_r2(state, accel, ratio, now),
             sim.effect_for_l2(state, sig["brake"], now))
 
@@ -137,7 +141,7 @@ def dry_run(seconds, gain, *, trigger_scale=None, game="wrc7", crash_mode="stron
     sim = load_effects(trigger_scale=trigger_scale)
     print_trigger_parameters(sim)
     state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
-    synth = hs.HapticSynth(gain=gain, crash_mode=crash_mode)
+    synth = hs.HapticSynth(gain=gain, crash_mode=crash_mode, peak_sink=lambda *args: None)
     # 时间以两倍速扫过假驾驶场景，8 秒的 60 Hz 样本能覆盖第 13 秒后的重刹。
     ticks = max(1, round(seconds * HZ))
     counts = (Counter(), Counter())
@@ -367,6 +371,59 @@ def release(sim, pad, off):
             time.sleep(1.0 / HZ)
 
 
+def demo_signals(t, pedal, brake):
+    """模拟四轮相对车速，踏板开度来自手柄，复用游戏中的整条扳机计算链。"""
+    ratio = 1.0
+    if t < 4:
+        label = "缓慢扣下 R2 和 L2，感受两种渐进阻力。"
+    elif t < 8:
+        label = "保持油门，感受 R2 减阻、打滑脉冲和恢复。"
+        if t < 7:
+            ratio += min(0.45, (t - 4) * 0.22)
+    elif t < 11:
+        label = "继续扣住 R2，感受两次换挡。"
+    else:
+        label = "松开 R2，扣住 L2，感受抱死前的减阻和 ABS 抓放。"
+        if 12 <= t < 15:
+            ratio -= min(0.45, (t - 12) * 0.22)
+    speed = 20.0
+    wheels = [speed * ratio] * 4
+    lock, slip = wt.wheel_states(speed, wheels)
+    return label, dict(pedal=pedal, brake=brake, brake_valid=True, rpm=4000, rpm_ratio=0.5,
+                       gear=2 + int(t >= 8.5) + int(t >= 10), speed_kmh=speed * 3.6,
+                       wheel_speed=[w / wt.WHEEL_RADIUS_M for w in wheels],
+                       slip_any=any(slip), lock_any=any(lock))
+
+
+def trigger_demo(trigger_scale):
+    try:
+        import pydualsense
+        sim = load_effects(pydualsense, trigger_scale=trigger_scale)
+        pad = open_pad(pydualsense)
+    except Exception as exc:
+        print(f"无法打开 DualSense，请检查 USB 连接和手柄依赖（{exc}）。")
+        return 3
+    off = (sim.TriggerModes.Off, 0, 0, "OFF")
+    try:
+        global _console_handler
+        _console_handler = install_console_cleanup(sim, pad, off)
+        pedals = Pedals(pad)
+        state = wt.TelemetryState(shift_ms=sim.SHIFT_MS)
+        print("扳机测试共 16 秒，可按 Ctrl+C 停止。", flush=True)
+        previous = None
+        start = time.monotonic()
+        while (t := time.monotonic() - start) < 16:
+            label, sig = demo_signals(t, pedals.R2 or 0, pedals.L2 or 0)
+            if label != previous:
+                print(label, flush=True)
+                previous = label
+            push(sim, pad, *calculate(sim, state, sig, t))
+            time.sleep(1.0 / HZ)
+    finally:
+        release(sim, pad, off)
+    return 0
+
+
 _console_handler = None
 
 
@@ -537,6 +594,10 @@ def live(seconds, gain, wait=0.0, idle_exit=0.0, exit_with_game=False, *, trigge
                 warned_odd = warned_read = False
                 if frame_slot is not None:
                     frame_slot.put(frame)
+            if last_frame is not None and now - last_new >= NEUTRAL_AFTER_S:
+                # 旧帧会在短断流期间复用，恢复首帧不可与上一段比较挡位或抓地力。
+                state.update(None, now)
+                last_frame = last_sig = None
             if got_frame is not None:
                 last_frame, last_new = got_frame, now
             elif getattr(reader, "stuck_odd", False) and not warned_odd:
@@ -601,6 +662,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", nargs="?", type=float, const=8.0)
     modes.add_argument("--crash-demo", action="store_true")
+    modes.add_argument("--trigger-demo", action="store_true")
     parser.add_argument("--crash-mode", choices=hs.CRASH_MODES, default="strong")
     modes.add_argument("--selftest", action="store_true")
     modes.add_argument("--find-game", action="store_true")
@@ -621,7 +683,8 @@ def main():
     if args.trigger_scale is not None and not 0.0 <= args.trigger_scale <= 1.0:
         parser.error("扳机力度缩放无效")
     if args.help:
-        print("用法：run.py [--dry-run [秒数] | --selftest | --find-game] [-s 秒数] [--wait 秒数] [--gain 增益]"
+        print("用法：run.py [--dry-run [秒数] | --selftest | --find-game | --crash-demo | --trigger-demo]"
+              " [-s 秒数] [--wait 秒数] [--gain 增益]"
               " [--trigger-scale 比例] [--idle-exit 秒数] [--test-crash] [--exit-with-game]"
               f" [--game {{{','.join(game_choices)}}}]\n"
               "默认读取游戏遥测并输出；离线演练默认 8 秒，真机默认不限制时长。\n"
@@ -629,6 +692,7 @@ def main():
               "--wait 指定等待首帧的最长秒数（默认 0，不限时）。\n"
               "--idle-exit 指定无新遥测帧多久后自动退出（默认 0，常驻，只有手动关才退）。\n"
               "--crash-demo 无需游戏，依次测试左右握把、原版、加强同相和加强反相。\n"
+              "--trigger-demo 无需游戏，按提示操作扳机，体验打滑、换挡和抱死。\n"
               "--crash-mode strong（默认加强）、classic（原版）、reverse（右侧碰撞反相）。\n"
               "--test-crash 每 2.5 秒凭空触发一次撞击震动，用来确认撞击层是否出声。\n"
               "--find-game 只查找游戏目录与遥测补丁，不启动设备。\n"
@@ -654,6 +718,8 @@ def main():
         parser.error("增益无效")
     if args.crash_demo:
         return crash_demo(args.gain)
+    if args.trigger_demo:
+        return trigger_demo(args.trigger_scale)
     if args.test_crash:
         hs.TEST_CRASH = True
         print("测试模式：每 2.5 秒凭空触发一次撞击震动，用于确认撞击层到底有没有出声。", flush=True)

@@ -204,7 +204,7 @@ def _wheel_states(frame):
     return [False] * 4, [w > SPIN_MIN_MS for w in wheels]
 
 
-def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
+def to_signals(frame, pedal=0, brake=None, g_lon_flip=True):
     """转换成与 WRC 逐键一致的字典；重复转换不推进标定或撞击状态。"""
     if frame is None:
         return None
@@ -220,7 +220,8 @@ def to_signals(frame, pedal=0, brake=0, g_lon_flip=True):
         "rpm_ratio": _clamp(rpm / rpm_max, 1.2),
         "rpm_scale": RPM_SCALE,
         "pedal": _pedal_value(frame.throttle, pedal),
-        "brake": _pedal_value(frame.brakes, brake),
+        "brake": _pedal_value(frame.brakes, brake or 0),
+        "brake_valid": math.isfinite(frame.brakes) or brake is not None,
         "speed_kmh": frame.speed * 3.6,
         # 单位必须与 wrc_telemetry 一致：那边把加速度除 G 转成「g」，
         # 直接透传 m/s² 会让下游的 CRASH_G_LAT=2.0(g) 在正常过弯时就被打穿
