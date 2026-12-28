@@ -1,0 +1,15 @@
+# Windows x64 / CPython 3.12
+pydualsense==0.7.5
+hidapi==0.16.0
+hidapi-usb==0.3.3
+numpy==2.5.5
+SoundCard==0.4.6
+cffi==2.1.1
+pycparser==3.12
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+altgraph==0.17.5
+setuptools==84.2.1
+packaging==26.4

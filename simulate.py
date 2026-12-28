@@ -148,24 +148,24 @@ class Engine:
         return accel, rpm, rpm_ratio
 
 
-def _scale_force(force):
+def _scale_force(force, scale=None):
     """Scale only p1 (resistance or vibration amplitude), not p0."""
-    return max(0, min(255, int(force * TRIGGER_FORCE_SCALE)))
+    return max(0, min(255, int(force * (TRIGGER_FORCE_SCALE if scale is None else scale))))
 
 
-def effect_for_r2(state, accel, rpm_ratio, now):
+def effect_for_r2(state, accel, rpm_ratio, now, scale=None):
     """Return (mode, p0, scaled force byte, tag) for the throttle trigger."""
     mode, p0, force, tag = _raw_effect_for_r2(state, accel, rpm_ratio, now)
     if tag == "THROTTLE":
         # 在最终量化之后扣除减阻量，避免轻油门的小幅预警全部被取整吞掉。
-        normal = _scale_force(force)
+        normal = _scale_force(force, scale)
         level = getattr(state, "slip_level", 0.0)
         relief = round(normal * SLIP_RELIEF * level)
         if level >= 0.20:
             relief = max(1, relief)
         return mode, p0, max(0, normal - relief), tag
     # 换挡也跟随已有全局倍率，低倍率不再被强行抬到 55%。
-    return mode, p0, _scale_force(force), tag
+    return mode, p0, _scale_force(force, scale), tag
 
 
 def _raw_effect_for_r2(state, accel, rpm_ratio, now):
@@ -194,7 +194,7 @@ def _raw_effect_for_r2(state, accel, rpm_ratio, now):
     return MODE_RIGID, 0, force, "THROTTLE"
 
 
-def effect_for_l2(state, brake, now):
+def effect_for_l2(state, brake, now, scale=None):
     """Return (mode, p0, p1, tag) for the brake trigger.
 
     平时：阻力随刹车行程渐进上升（BRAKE_BASELINE → BRAKE_MAX_FORCE）。
@@ -216,7 +216,7 @@ def effect_for_l2(state, brake, now):
             tag = "ABS_REL"
     elif pressed:
         force *= 1.0 - LOCK_RELIEF * getattr(state, "lock_level", 0.0)
-    return MODE_RIGID, 0, _scale_force(force), tag
+    return MODE_RIGID, 0, _scale_force(force, scale), tag
 
 
 def apply_effect(trig, mode, p0, p1):

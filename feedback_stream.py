@@ -103,12 +103,13 @@ class Diagnostics:
         with self._lock:
             self._events.append((stamp, kind, source, strength, direction))
 
-    def report(self, stamp, sig, r2, l2, pad, audio):
+    def report(self, stamp, sig, r2, l2, pad, audio, grips=None, *, controller=None):
         if not sig:
             return
         self._reports.append((stamp, sig.get("session", 0), sig["gear"], round(sig["speed_kmh"], 2),
                               sig.get("wheel_status"), sig["pedal"], sig["brake"],
-                              r2[-1], r2[2], l2[-1], l2[2], bool(pad), bool(audio)))
+                              r2[-1], r2[2], l2[-1], l2[2], bool(pad), bool(audio),
+                              *(grips or ()), *((controller,) if controller is not None else ())))
 
     def snapshot(self, now):
         def recent(rows):
@@ -116,27 +117,37 @@ class Diagnostics:
 
         with self._lock:
             events = tuple(self._events)
+        size = len(self._reports[-1]) if self._reports else 0
+        extra = {15: ["left_pct", "right_pct"],
+                 16: ["left_pct", "right_pct", "controller"]}.get(size, [])
         return dict(build=self.build, game=self.game,
                     report_fields=["ms", "session", "gear", "kmh", "wheels", "throttle", "brake",
-                                   "r2", "r2_byte", "l2", "l2_byte", "hid", "audio"],
+                                   "r2", "r2_byte", "l2", "l2_byte", "hid", "audio"] + extra,
                     event_fields=["ms", "event", "source", "value", "side"],
                     reports=recent(self._reports), events=recent(events))
 
-    def export(self, now):
+    def export(self, now, *, folder=None, result=None, preview=False):
         if not self._writing.acquire(blocking=False):
             return
         snapshot = self.snapshot(now)
-        thread = threading.Thread(target=self._save, args=(snapshot,), daemon=True)
+        if preview:
+            snapshot["preview"] = True
+        thread = threading.Thread(target=self._save, args=(snapshot,folder,result), daemon=True)
         thread.start()
 
-    def _save(self, snapshot):
+    def _save(self, snapshot, folder=None, result=None):
         try:
             base = sys.executable if getattr(sys, "frozen", False) else __file__
-            target = Path(base).with_name(datetime.now().strftime("feedback-%Y%m%d-%H%M%S-%f.json"))
+            location = Path(base).parent if folder is None else Path(folder)
+            target = location / datetime.now().strftime("feedback-%Y%m%d-%H%M%S-%f.json")
             with target.open("x", encoding="utf-8") as fp:
                 json.dump(snapshot, fp, ensure_ascii=False)
             print(f"已在程序目录保存最近五秒的反馈摘要 {target.name}", flush=True)
+            if result:
+                result("反馈摘要已保存到程序目录  " + target.name)
         except OSError as exc:
             print(f"写入反馈摘要失败（{exc}）。", flush=True)
+            if result:
+                result("导出失败，请检查程序目录写入权限")
         finally:
             self._writing.release()

@@ -3,6 +3,8 @@ __pycache__/
 *.log
 crash_peaks.log
 feedback-*.json
+settings.json
+legacy-launchers.json
 
 # 构建产物
 build/

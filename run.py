@@ -828,6 +828,7 @@ def main():
     parser.add_argument("--exit-with-game", action="store_true")
     game_choices = (*launcher.GAMES, "auto")
     parser.add_argument("--game", default="wrc7")
+    modes.add_argument("--studio", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.game not in game_choices:
         parser.exit(2, f"--game 参数无效，可选值：{'、'.join(game_choices)}。\n")
@@ -891,12 +892,20 @@ def main():
     if offline:
         return dry_run(seconds, args.gain, trigger_scale=args.trigger_scale, game=args.game,
                        crash_mode=args.crash_mode)
+    if args.studio:
+        import studio
+        return studio.run(sys.modules[__name__], args)
     return live(seconds, args.gain, args.wait, args.idle_exit,
                 exit_with_game=args.exit_with_game, trigger_scale=args.trigger_scale, game=args.game,
                 crash_mode=args.crash_mode, **options)
 
 
 if __name__ == "__main__":
+    # Windows 便携版重定向到文件或管道时默认沿用本地代码页，与 UTF-8 启动菜单不一致。
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         rc = main()
     except SystemExit as exc:

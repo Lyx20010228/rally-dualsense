@@ -114,7 +114,7 @@ CRASH_DUCK = 0.92        # 撞击瞬间把其他层压掉的比例：压得越�
 SHIFT_DUCK = 0.75        # 换挡瞬间把常态层压掉的比例：靠权重硬顶会让咔哒穿进软膝变成滋啦，
                          # 改成让常态退让，峰值不涨、比例照样拉开
 
-BUILD = "v0.3.0"    # 构建标记：启动时打印，用来确认跑的是哪个版本
+BUILD = "v1.0.0"    # DualSense 桌面版
 TEST_CRASH = False       # 由 --test-crash 打开：每 2.5 秒凭空放一次撞击震动（排查用）
 
 def engine_frequency(f0):
@@ -295,6 +295,7 @@ class HapticSynth(object):
         self.fs = fs
         self.cylinders = cylinders
         self.gain = gain
+        self.road_scale = self.hit_scale = 1.0
         self.limit = limit
         self.coeff = smoothing
 
@@ -798,13 +799,14 @@ class HapticSynth(object):
             if shift_duck < 0.2:
                 shift_duck = 0.2
             duck = crash_duck * shift_duck
-            base = ((W_ENGINE * eng + W_SLIP * sl * trem + 1.25 * landing) * duck
-                    + W_SHIFT * shf * crash_duck)
+            base = ((W_ENGINE * eng + W_SLIP * sl * trem * self.road_scale
+                     + 1.25 * landing * self.hit_scale) * duck
+                    + W_SHIFT * shf * crash_duck * self.hit_scale)
             # 仅反转右侧碰撞层，保留引擎、换挡、路面和打滑的原始相位。
-            left = (base + self.crash_left * W_CRASH * crs
-                    + (W_ROAD * road_l + self.impact_left * W_IMPACT * imp) * duck)
-            right = (base + self.crash_sign * self.crash_right * W_CRASH * crs
-                     + (W_ROAD * road_r + self.impact_right * W_IMPACT * imp) * duck)
+            left = (base + self.crash_left * W_CRASH * crs * self.hit_scale
+                    + (W_ROAD * road_l * self.road_scale + self.impact_left * W_IMPACT * imp * self.hit_scale) * duck)
+            right = (base + self.crash_sign * self.crash_right * W_CRASH * crs * self.hit_scale
+                     + (W_ROAD * road_r * self.road_scale + self.impact_right * W_IMPACT * imp * self.hit_scale) * duck)
             l = self.dc[0].process(left * self.gain * MIX_GAIN)
             r = self.dc[1].process(right * self.gain * MIX_GAIN)
             # 软膝限幅：0.85 以下完全线性，之上平滑压到 ±limit。
@@ -1102,6 +1104,8 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_m
                     print("测试撞击：已触发一次（现场听感用）", flush=True)
                 if frame_source is not None:
                     batch = frame_source.drain(now)
+                    if hasattr(frame_source, "tune"):
+                        frame_source.tune(synth)
                     for sig, stamp, shifted in batch:
                         synth.update(sig, stamp, shifted=shifted)
                 else:
@@ -1114,6 +1118,8 @@ def run_device(seconds=0.0, gain=1.0, telemetry=None, frame_source=None, crash_m
                 if not batch and (synth._last_valid_t is None or now-synth._last_valid_t > 0.035):
                     synth.update(None, now)
                 low = synth.render(block)
+                if hasattr(frame_source, "levels"):
+                    low = frame_source.levels(low)
                 STATUS["crashes"] = synth.n_crashes
                 STATUS["landings"] = synth.n_landings
                 STATUS["scrapes"] = synth.n_scrapes
